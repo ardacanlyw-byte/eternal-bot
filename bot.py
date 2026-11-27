@@ -1,4 +1,5 @@
 import os
+import sys
 import json
 import time
 import random
@@ -12,12 +13,12 @@ from discord import app_commands
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
-# --- RENDER PORT UYARISINI ÇÖZMEK İÇİN WEB SUNUCUSU ---
+# --- WEB SERVER (keeps Render's port check happy) ---
 app = Flask('')
 
 @app.route('/')
 def home():
-    return "Bot aktif ve çalışıyor!"
+    return "Eternal is online!"
 
 def run_web():
     port = int(os.environ.get("PORT", 8080))
@@ -25,18 +26,22 @@ def run_web():
 
 def keep_alive():
     threading.Thread(target=run_web, daemon=True).start()
-# -----------------------------------------------------
+# ----------------------------------------------------
 
 load_dotenv()
 TOKEN = os.getenv('DISCORD_TOKEN')
 
-LOG_CHANNEL_NAME = "︰꒷❗・log"
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+except Exception:
+    pass
+
+LOG_CHANNEL_NAME = "︰꒷❗・log"   # fallback if /log-channel was never used
 PARTNER_KEYWORD = "partners"
 
-AUTO_TIMEOUT_WARNS = 3      # Bu kadar uyarıda otomatik timeout
-AUTO_TIMEOUT_MINUTES = 60   # Otomatik timeout süresi
-XP_COOLDOWN = 60            # XP kazanma bekleme süresi (sn)
-SPAM_LIMIT = 6              # 6 saniyede bu kadar mesaj = spam
+AUTO_TIMEOUT_WARNS = 3      # warnings before an automatic timeout
+AUTO_TIMEOUT_MINUTES = 60   # automatic timeout length
+SPAM_LIMIT = 6              # this many messages in 6 seconds = spam
 START_TIME = time.time()
 
 intents = discord.Intents.default()
@@ -49,52 +54,70 @@ intents.reactions = True
 
 class EternalBot(commands.Bot):
     async def close(self):
-        # Kapanmadan (deploy/yeniden başlatma) önce son bir yedek al
+        # Take one last backup before shutting down (deploy / restart)
         try:
             await asyncio.wait_for(do_backup(force=True), timeout=15)
         except Exception as e:
-            print("Kapanış yedeği alınamadı:", e)
+            print("Shutdown backup failed:", e)
         await super().close()
 
 bot = EternalBot(command_prefix="!", intents=intents,
                  allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True, replied_user=False))
 
+# =====================================================
+# THEME / LOOK
+# =====================================================
+class C:
+    MAIN = discord.Color(0x5865F2)
+    OK = discord.Color(0x57F287)
+    ERR = discord.Color(0xED4245)
+    WARN = discord.Color(0xFEE75C)
+    ORANGE = discord.Color(0xF59E42)
+    GOLD = discord.Color(0xF1C40F)
+    DARK = discord.Color(0x2B2D31)
+    PURPLE = discord.Color(0x9B59B6)
+
+BRAND = "Eternal • Guard & Community"
+ICONS = {"ok": "✅", "err": "❌", "warn": "⚠️", "info": "ℹ️"}
+KIND_COLORS = {"ok": C.OK, "err": C.ERR, "warn": C.WARN, "info": C.MAIN}
+
 def now():
     return datetime.datetime.now(datetime.timezone.utc)
 
-def get_log_channel(guild):
-    if guild is None:
-        return None
-    return discord.utils.get(guild.text_channels, name=LOG_CHANNEL_NAME)
-
-async def send_log(guild, embed):
-    ch = get_log_channel(guild)
-    if ch:
-        try:
-            await ch.send(embed=embed)
-        except Exception as e:
-            print("Log gönderilemedi:", e)
+def make_embed(title=None, desc=None, color=C.MAIN):
+    e = discord.Embed(title=title, description=desc, color=color, timestamp=now())
+    e.set_footer(text=BRAND)
+    return e
 
 def log_embed(title, color):
-    return discord.Embed(title=title, color=color, timestamp=now())
+    return make_embed(title, None, color)
+
+async def reply(interaction, text, kind="ok", ephemeral=True, view=None):
+    """Sends a clean one-line embed answer (works before or after the first response)."""
+    e = discord.Embed(description=f"{ICONS[kind]}  {text}", color=KIND_COLORS[kind])
+    kwargs = {"embed": e, "ephemeral": ephemeral}
+    if view is not None:
+        kwargs["view"] = view
+    if interaction.response.is_done():
+        await interaction.followup.send(**kwargs)
+    else:
+        await interaction.response.send_message(**kwargs)
 
 # =====================================================
-# VERİ DEPOLAMA (data.json)
-# Not: Render ücretsiz planda dosyalar yeniden başlatmada sıfırlanır.
+# DATA STORAGE (data.json)
+# Note: on Render's free plan local files reset on restart; see the Discord backup below.
 # =====================================================
 DATA_FILE = "data.json"
 db = {
-    "guilds": {},      # sunucu ayarları
-    "xp": {},          # xp[gid][uid] = xp
-    "warns": {},       # warns[gid][uid] = [sebepler]
-    "afk": {},         # afk[gid][uid] = sebep
-    "level_roles": {}, # level_roles[gid][seviye] = rol_id
+    "guilds": {},      # per-server settings
+    "warns": {},       # warns[gid][uid] = [reasons]
+    "afk": {},         # afk[gid][uid] = reason
     "giveaways": [],
     "tempbans": [],
 }
 dirty = False
-backup_dirty = False   # Discord yedeği gerekiyor mu?
-backup_ready = False   # Geri yükleme başarılı olmadan yedek alınmaz (veri ezilmesin diye)
+backup_dirty = False
+backup_ready = False   # no backups until a restore succeeded (so old data is never overwritten)
 
 def load_db():
     if os.path.exists(DATA_FILE):
@@ -104,7 +127,10 @@ def load_db():
             if isinstance(saved, dict):
                 db.update(saved)
         except Exception as e:
-            print("data.json okunamadı:", e)
+            print("Could not read data.json:", e)
+    # The level system was removed: drop its old data
+    db.pop("xp", None)
+    db.pop("level_roles", None)
 
 def save_db():
     global dirty
@@ -113,7 +139,7 @@ def save_db():
             json.dump(db, f, ensure_ascii=False, indent=2)
         dirty = False
     except Exception as e:
-        print("data.json yazılamadı:", e)
+        print("Could not write data.json:", e)
 
 def mark():
     global dirty, backup_dirty
@@ -125,7 +151,7 @@ def gcfg(gid):
 
 load_db()
 
-# --- PARTNER VERİSİ ---
+# --- PARTNER DATA ---
 PARTNERS_FILE = "partners.json"
 
 def default_partner_data():
@@ -154,23 +180,55 @@ def save_partner_data(data):
         json.dump(data, f, ensure_ascii=False, indent=4)
     backup_dirty = True
 
-# --- SEVİYE HESABI ---
-def level_from_xp(xp):
-    return int((xp / 50) ** 0.5)
-
-def xp_for_level(level):
-    return 50 * level * level
-
-# Bellek içi takipçiler
+# In-memory trackers
 spam_tracker = defaultdict(list)
-last_xp_time = {}
 snipes = {}
 
 # =====================================================
-# ÜCRETSİZ YEDEKLEME (Discord'daki gizli kanala)
-# Render yeniden başlayınca dosyalar silinir; bot verileri bu kanaldan geri yükler.
+# LOG CHANNEL HELPERS
 # =====================================================
-BACKUP_CHANNEL_NAME = "bot-yedek"
+def get_log_channel(guild):
+    if guild is None:
+        return None
+    cid = gcfg(guild.id).get("log_channel")
+    if cid:
+        ch = guild.get_channel(cid)
+        if ch:
+            return ch
+    return discord.utils.get(guild.text_channels, name=LOG_CHANNEL_NAME)
+
+async def send_log(guild, embed):
+    ch = get_log_channel(guild)
+    if ch:
+        try:
+            await ch.send(embed=embed)
+        except Exception as e:
+            print("Could not send log:", e)
+
+async def mod_log(guild, title, color, target, moderator, reason=None, extra=None):
+    e = log_embed(title, color)
+    mention = getattr(target, "mention", f"<@{target.id}>")
+    e.add_field(name="Target", value=f"{mention} (`{target.id}`)", inline=True)
+    e.add_field(name="Moderator", value=moderator.mention, inline=True)
+    if reason:
+        e.add_field(name="Reason", value=reason[:1000], inline=False)
+    if extra:
+        e.add_field(name=extra[0], value=extra[1], inline=True)
+    await send_log(guild, e)
+
+async def dm_user(member, guild, action, reason):
+    try:
+        e = make_embed(f"You were {action} in {guild.name}", None, C.ERR)
+        e.add_field(name="Reason", value=reason[:1000], inline=False)
+        await member.send(embed=e)
+    except Exception:
+        pass
+
+# =====================================================
+# FREE BACKUP (hidden Discord channel)
+# Render wipes files on restart; the bot restores its data from this channel.
+# =====================================================
+BACKUP_CHANNEL_NAME = "bot-yedek"   # kept as-is so your existing backups are still found
 startup_done = False
 
 def get_backup_guild():
@@ -193,7 +251,7 @@ async def get_backup_channel(create=True):
     }
     return await guild.create_text_channel(
         BACKUP_CHANNEL_NAME, overwrites=overwrites,
-        topic="Bot veri yedeği - bu kanalı silme!", reason="Bot veri yedeği"
+        topic="Bot data backup - do not delete this channel!", reason="Bot data backup"
     )
 
 async def restore_backup():
@@ -201,7 +259,7 @@ async def restore_backup():
     try:
         ch = await get_backup_channel(create=True)
         if ch is None:
-            print("Yedek kanalı için sunucu bulunamadı.")
+            print("No server found for the backup channel.")
             return
         async for msg in ch.history(limit=20):
             if msg.author.id != bot.user.id:
@@ -214,19 +272,20 @@ async def restore_backup():
                 saved = json.loads(raw.decode("utf-8"))
                 if isinstance(saved, dict):
                     db.update(saved)
+                    db.pop("xp", None)
+                    db.pop("level_roles", None)
                 with open(DATA_FILE, "w", encoding="utf-8") as f:
                     f.write(raw.decode("utf-8"))
             if "partners.json" in files:
                 raw = await files["partners.json"].read()
-                json.loads(raw.decode("utf-8"))  # geçerli mi kontrol et
+                json.loads(raw.decode("utf-8"))
                 with open(PARTNERS_FILE, "w", encoding="utf-8") as f:
                     f.write(raw.decode("utf-8"))
-            print("Yedek başarıyla geri yüklendi.")
+            print("Backup restored successfully.")
             break
         backup_ready = True
     except Exception as e:
-        # Hata olursa yedek almayı kapalı tut ki eski yedek ezilmesin
-        print("Yedek geri yüklenemedi, yedekleme kapalı:", e)
+        print("Backup restore failed, backups disabled:", e)
 
 async def do_backup(force=False):
     global backup_dirty
@@ -244,8 +303,7 @@ async def do_backup(force=False):
             return False
         files = [discord.File(DATA_FILE, filename="data.json"),
                  discord.File(PARTNERS_FILE, filename="partners.json")]
-        await ch.send(content=f"📦 Yedek • {discord.utils.format_dt(now(), 'f')}", files=files)
-        # Son 2 yedek kalsın, eskileri sil
+        await ch.send(content=f"📦 Backup • {discord.utils.format_dt(now(), 'f')}", files=files)
         mine = [m async for m in ch.history(limit=15) if m.author.id == bot.user.id]
         for m in mine[2:]:
             try:
@@ -255,7 +313,7 @@ async def do_backup(force=False):
         return True
     except Exception as e:
         backup_dirty = True
-        print("Yedek alınamadı:", e)
+        print("Backup failed:", e)
         return False
 
 @tasks.loop(seconds=120)
@@ -268,13 +326,13 @@ async def backup_loop():
 @bot.event
 async def on_ready():
     global startup_done
-    print(f'{bot.user} aktif ve çalışıyor!')
+    print(f'{bot.user} is online!')
     if not startup_done:
         startup_done = True
-        await restore_backup()   # önce yedeği geri yükle, sonra görevleri başlat
+        await restore_backup()
     try:
         synced = await bot.tree.sync()
-        print(f"{len(synced)} adet slash komutu senkronize edildi.")
+        print(f"Synced {len(synced)} slash commands.")
     except Exception as e:
         print(e)
     if not autosave.is_running():
@@ -286,7 +344,7 @@ async def on_ready():
     await bot.change_presence(activity=discord.Activity(type=discord.ActivityType.watching, name="Eternal | /help"))
 
 # =====================================================
-# ARKA PLAN GÖREVLERİ (otomatik kayıt, tempban, çekiliş)
+# BACKGROUND TASKS (autosave, tempbans, giveaways)
 # =====================================================
 @tasks.loop(seconds=30)
 async def autosave():
@@ -304,14 +362,14 @@ async def finish_giveaway(g):
     if reaction:
         users = [u async for u in reaction.users() if not u.bot]
     winners = random.sample(users, min(g["winners"], len(users))) if users else []
-    embed = discord.Embed(title=f"🎉 {g['prize']}", color=discord.Color.dark_gray(), timestamp=now())
+    embed = make_embed(f"🎉 {g['prize']}", None, C.DARK)
     if winners:
         mentions = ", ".join(w.mention for w in winners)
-        embed.description = f"**Çekiliş bitti!**\nKazanan(lar): {mentions}"
-        await ch.send(f"🎊 Tebrikler {mentions}! **{g['prize']}** kazandınız!", reference=msg)
+        embed.description = f"**Giveaway ended!**\nWinner(s): {mentions}"
+        await ch.send(f"🎊 Congratulations {mentions}! You won **{g['prize']}**!", reference=msg)
     else:
-        embed.description = "**Çekiliş bitti!**\nYeterli katılım olmadı."
-        await ch.send("Çekilişe kimse katılmadığı için kazanan yok.", reference=msg)
+        embed.description = "**Giveaway ended!**\nNot enough entries."
+        await ch.send("Nobody entered the giveaway, so there is no winner.", reference=msg)
     try:
         await msg.edit(embed=embed)
     except Exception:
@@ -325,7 +383,7 @@ async def timed_tasks():
             guild = bot.get_guild(tb["guild"])
             if guild:
                 try:
-                    await guild.unban(discord.Object(id=tb["user_id"]), reason="Tempban süresi doldu")
+                    await guild.unban(discord.Object(id=tb["user_id"]), reason="Tempban expired")
                 except Exception:
                     pass
             db["tempbans"].remove(tb)
@@ -340,45 +398,44 @@ async def timed_tasks():
             raid_until.pop(gid, None)
             g = bot.get_guild(gid)
             if g:
-                await send_log(g, log_embed("✅ Raid Modu Sona Erdi", discord.Color.green()))
+                await send_log(g, log_embed("✅ Raid Mode Ended", C.OK))
 
 # =====================================================
-# LOG SİSTEMLERİ
+# LOG EVENTS
 # =====================================================
-
 @bot.event
 async def on_message_delete(message):
     if message.guild is None or (message.author and message.author.bot):
         return
     if message.content:
         snipes[message.channel.id] = (message.content, message.author, now())
-    e = log_embed("🗑️ Mesaj Silindi", discord.Color.red())
-    e.add_field(name="Kanal", value=message.channel.mention, inline=True)
-    e.add_field(name="Yazar", value=message.author.mention if message.author else "Bilinmiyor", inline=True)
-    e.add_field(name="İçerik", value=(message.content or "İçerik yok (Medya vb.)")[:1024], inline=False)
+    e = log_embed("🗑️ Message Deleted", C.ERR)
+    e.add_field(name="Channel", value=message.channel.mention, inline=True)
+    e.add_field(name="Author", value=message.author.mention if message.author else "Unknown", inline=True)
+    e.add_field(name="Content", value=(message.content or "No text (media, etc.)")[:1024], inline=False)
     await send_log(message.guild, e)
 
 @bot.event
 async def on_message_edit(before, after):
     if before.guild is None or before.author.bot or before.content == after.content:
         return
-    e = log_embed("✏️ Mesaj Düzenlendi", discord.Color.orange())
-    e.add_field(name="Kanal", value=before.channel.mention, inline=True)
-    e.add_field(name="Yazar", value=before.author.mention, inline=True)
-    e.add_field(name="Eski", value=(before.content or "-")[:1024], inline=False)
-    e.add_field(name="Yeni", value=(after.content or "-")[:1024], inline=False)
-    e.add_field(name="Mesaja Git", value=f"[Tıkla]({after.jump_url})", inline=False)
+    e = log_embed("✏️ Message Edited", C.ORANGE)
+    e.add_field(name="Channel", value=before.channel.mention, inline=True)
+    e.add_field(name="Author", value=before.author.mention, inline=True)
+    e.add_field(name="Before", value=(before.content or "-")[:1024], inline=False)
+    e.add_field(name="After", value=(after.content or "-")[:1024], inline=False)
+    e.add_field(name="Jump", value=f"[Go to message]({after.jump_url})", inline=False)
     await send_log(before.guild, e)
 
 @bot.event
 async def on_member_ban(guild, user):
-    e = log_embed("🔨 Kullanıcı Yasaklandı (Ban)", discord.Color.dark_red())
-    e.add_field(name="Kullanıcı", value=f"{user} ({user.id})", inline=False)
+    e = log_embed("🔨 Member Banned", discord.Color.dark_red())
+    e.add_field(name="User", value=f"{user} (`{user.id}`)", inline=False)
     try:
         async for entry in guild.audit_logs(limit=5, action=discord.AuditLogAction.ban):
             if entry.target and entry.target.id == user.id:
-                e.add_field(name="Yetkili", value=entry.user.mention, inline=True)
-                e.add_field(name="Sebep", value=entry.reason or "Belirtilmedi", inline=True)
+                e.add_field(name="Moderator", value=entry.user.mention, inline=True)
+                e.add_field(name="Reason", value=entry.reason or "No reason provided", inline=True)
                 break
     except Exception:
         pass
@@ -386,92 +443,125 @@ async def on_member_ban(guild, user):
 
 @bot.event
 async def on_member_unban(guild, user):
-    e = log_embed("🔓 Yasak Kaldırıldı (Unban)", discord.Color.green())
-    e.add_field(name="Kullanıcı", value=f"{user} ({user.id})", inline=False)
+    e = log_embed("🔓 Member Unbanned", C.OK)
+    e.add_field(name="User", value=f"{user} (`{user.id}`)", inline=False)
     await send_log(guild, e)
 
+# --- Welcome / Goodbye (Mimu-style: greet text + customizable embed) ---
+GREET_DEFAULTS = {
+    "welcome": {
+        "title": "Welcome to {server}!",
+        "description": "Hey {user}, glad to have you here!\nYou are member **#{count}**.",
+        "message": "{user}",
+        "color": C.OK,
+    },
+    "goodbye": {
+        "title": "Goodbye!",
+        "description": "**{username}** has left **{server}**.\nWe are now **{count}** members.",
+        "message": None,
+        "color": C.ORANGE,
+    },
+}
+
 def fmt_text(text, member):
-    return (text.replace("{user}", member.mention)
+    if not text:
+        return text
+    return (text.replace("\\n", "\n")
+                .replace("{user}", member.mention)
+                .replace("{username}", member.name)
                 .replace("{name}", member.name)
                 .replace("{server}", member.guild.name)
                 .replace("{count}", str(member.guild.member_count)))
+
+def greet_block(guild_id, kind):
+    cfg = gcfg(guild_id)
+    block = cfg.get(kind)
+    if not block and cfg.get("welcome_channel"):   # old single-channel setup still works
+        block = {"channel": cfg["welcome_channel"]}
+    return block
+
+def build_greet(block, member, kind):
+    d = GREET_DEFAULTS[kind]
+    title = fmt_text(block.get("title") or d["title"], member)
+    desc = fmt_text(block.get("description") or d["description"], member)
+    e = discord.Embed(title=title, description=desc, color=d["color"], timestamp=now())
+    e.set_author(name=member.display_name, icon_url=member.display_avatar.url)
+    if member.guild.icon:
+        e.set_thumbnail(url=member.guild.icon.url)
+    if block.get("image"):
+        e.set_image(url=block["image"])
+    e.set_footer(text=f"{member.guild.name} • {member.guild.member_count} members")
+    content = fmt_text(block.get("message") if block.get("message") is not None else d["message"], member)
+    return content, e
+
+async def send_greet(member, kind):
+    block = greet_block(member.guild.id, kind)
+    if not block or not block.get("channel"):
+        return
+    ch = member.guild.get_channel(block["channel"])
+    if not ch:
+        return
+    content, e = build_greet(block, member, kind)
+    try:
+        await ch.send(content=content or None, embed=e,
+                      allowed_mentions=discord.AllowedMentions(users=True))
+    except Exception as ex:
+        print(f"Could not send {kind} message:", ex)
 
 @bot.event
 async def on_member_join(member):
     if await antiraid_check(member):
         return
-    e = log_embed("📥 Üye Katıldı", discord.Color.green())
-    e.add_field(name="Üye", value=f"{member.mention} ({member.id})", inline=False)
-    e.add_field(name="Hesap Tarihi", value=member.created_at.strftime("%d-%m-%Y"), inline=True)
+    e = log_embed("📥 Member Joined", C.OK)
+    e.add_field(name="Member", value=f"{member.mention} (`{member.id}`)", inline=False)
+    e.add_field(name="Account Created", value=discord.utils.format_dt(member.created_at, "R"), inline=True)
     e.set_thumbnail(url=member.display_avatar.url)
     await send_log(member.guild, e)
 
     cfg = gcfg(member.guild.id)
-    # Otomatik rol
     if cfg.get("autorole") and not member.bot:
         role = member.guild.get_role(cfg["autorole"])
         if role:
             try:
-                await member.add_roles(role, reason="Otomatik rol")
+                await member.add_roles(role, reason="Auto role")
             except Exception as ex:
-                print("Otomatik rol verilemedi:", ex)
-    # Hoş geldin mesajı
-    if cfg.get("welcome_channel"):
-        ch = member.guild.get_channel(cfg["welcome_channel"])
-        if ch:
-            text = cfg.get("welcome_message") or "Hoş geldin {user}! **{server}** sunucusunun **{count}.** üyesisin 🎉"
-            we = discord.Embed(description=fmt_text(text, member), color=discord.Color.green(), timestamp=now())
-            we.set_author(name="Yeni Üye!", icon_url=member.display_avatar.url)
-            we.set_thumbnail(url=member.display_avatar.url)
-            try:
-                await ch.send(content=member.mention, embed=we)
-            except Exception:
-                pass
+                print("Could not give auto role:", ex)
+    await send_greet(member, "welcome")
 
 @bot.event
 async def on_member_remove(member):
-    e = log_embed("📤 Üye Ayrıldı", discord.Color.dark_orange())
-    e.add_field(name="Üye", value=f"{member} ({member.id})", inline=False)
+    e = log_embed("📤 Member Left", C.ORANGE)
+    e.add_field(name="Member", value=f"{member} (`{member.id}`)", inline=False)
     e.set_thumbnail(url=member.display_avatar.url)
     await send_log(member.guild, e)
-
-    cfg = gcfg(member.guild.id)
-    if cfg.get("welcome_channel"):
-        ch = member.guild.get_channel(cfg["welcome_channel"])
-        if ch:
-            le = discord.Embed(description=f"👋 **{member.name}** sunucudan ayrıldı. Kalan üye: **{member.guild.member_count}**",
-                               color=discord.Color.dark_orange())
-            try:
-                await ch.send(embed=le)
-            except Exception:
-                pass
+    await send_greet(member, "goodbye")
 
 @bot.event
 async def on_member_update(before, after):
     if before.roles != after.roles:
         added = [r.mention for r in after.roles if r not in before.roles]
         removed = [r.mention for r in before.roles if r not in after.roles]
-        e = log_embed("🎭 Roller Güncellendi", discord.Color.blurple())
-        e.add_field(name="Üye", value=after.mention, inline=False)
+        e = log_embed("🎭 Roles Updated", C.MAIN)
+        e.add_field(name="Member", value=after.mention, inline=False)
         if added:
-            e.add_field(name="Eklenen", value=", ".join(added), inline=False)
+            e.add_field(name="Added", value=", ".join(added), inline=False)
         if removed:
-            e.add_field(name="Kaldırılan", value=", ".join(removed), inline=False)
+            e.add_field(name="Removed", value=", ".join(removed), inline=False)
         await send_log(after.guild, e)
     if before.nick != after.nick:
-        e = log_embed("📝 Takma Ad Değişti", discord.Color.blue())
-        e.add_field(name="Üye", value=after.mention, inline=False)
-        e.add_field(name="Eski", value=before.nick or "Yok", inline=True)
-        e.add_field(name="Yeni", value=after.nick or "Yok", inline=True)
+        e = log_embed("📝 Nickname Changed", C.MAIN)
+        e.add_field(name="Member", value=after.mention, inline=False)
+        e.add_field(name="Before", value=before.nick or "None", inline=True)
+        e.add_field(name="After", value=after.nick or "None", inline=True)
         await send_log(after.guild, e)
     if before.timed_out_until != after.timed_out_until:
         if after.timed_out_until:
-            e = log_embed("🔇 Üye Susturuldu (Timeout)", discord.Color.dark_gold())
-            e.add_field(name="Üye", value=after.mention, inline=True)
-            e.add_field(name="Bitiş", value=discord.utils.format_dt(after.timed_out_until, "R"), inline=True)
+            e = log_embed("🔇 Member Timed Out", C.WARN)
+            e.add_field(name="Member", value=after.mention, inline=True)
+            e.add_field(name="Ends", value=discord.utils.format_dt(after.timed_out_until, "R"), inline=True)
         else:
-            e = log_embed("🔊 Susturma Kaldırıldı", discord.Color.green())
-            e.add_field(name="Üye", value=after.mention, inline=True)
+            e = log_embed("🔊 Timeout Removed", C.OK)
+            e.add_field(name="Member", value=after.mention, inline=True)
         await send_log(after.guild, e)
 
 @bot.event
@@ -479,22 +569,22 @@ async def on_voice_state_update(member, before, after):
     if before.channel == after.channel:
         return
     if before.channel is None:
-        desc = f"{member.mention} → {after.channel.mention} kanalına girdi"
-        title, color = "🎙️ Ses Kanalına Giriş", discord.Color.green()
+        desc = f"{member.mention} joined {after.channel.mention}"
+        title, color = "🎙️ Voice Join", C.OK
     elif after.channel is None:
-        desc = f"{member.mention} → {before.channel.mention} kanalından çıktı"
-        title, color = "🎙️ Ses Kanalından Çıkış", discord.Color.red()
+        desc = f"{member.mention} left {before.channel.mention}"
+        title, color = "🎙️ Voice Leave", C.ERR
     else:
         desc = f"{member.mention}: {before.channel.mention} → {after.channel.mention}"
-        title, color = "🎙️ Ses Kanalı Değişti", discord.Color.orange()
+        title, color = "🎙️ Voice Move", C.ORANGE
     e = log_embed(title, color)
     e.description = desc
     await send_log(member.guild, e)
 
 @bot.event
 async def on_guild_channel_create(channel):
-    e = log_embed("📁 Kanal Oluşturuldu", discord.Color.green())
-    e.add_field(name="Kanal", value=f"{channel.mention} ({channel.name})", inline=False)
+    e = log_embed("📁 Channel Created", C.OK)
+    e.add_field(name="Channel", value=f"{channel.mention} ({channel.name})", inline=False)
     await send_log(channel.guild, e)
 
 @bot.event
@@ -504,14 +594,14 @@ async def on_guild_channel_delete(channel):
         channel_cache[channel.id] = info
         while len(channel_cache) > 300:
             channel_cache.pop(next(iter(channel_cache)))
-    e = log_embed("🗑️ Kanal Silindi", discord.Color.red())
-    e.add_field(name="Kanal", value=channel.name, inline=False)
+    e = log_embed("🗑️ Channel Deleted", C.ERR)
+    e.add_field(name="Channel", value=channel.name, inline=False)
     await send_log(channel.guild, e)
 
 @bot.event
 async def on_guild_role_create(role):
-    e = log_embed("🆕 Rol Oluşturuldu", discord.Color.green())
-    e.add_field(name="Rol", value=f"{role.mention} ({role.name})", inline=False)
+    e = log_embed("🆕 Role Created", C.OK)
+    e.add_field(name="Role", value=f"{role.mention} ({role.name})", inline=False)
     await send_log(role.guild, e)
 
 @bot.event
@@ -520,26 +610,26 @@ async def on_guild_role_delete(role):
                            "color": role.colour.value, "hoist": role.hoist, "mentionable": role.mentionable}
     while len(role_cache) > 300:
         role_cache.pop(next(iter(role_cache)))
-    e = log_embed("🗑️ Rol Silindi", discord.Color.red())
-    e.add_field(name="Rol", value=role.name, inline=False)
+    e = log_embed("🗑️ Role Deleted", C.ERR)
+    e.add_field(name="Role", value=role.name, inline=False)
     await send_log(role.guild, e)
 
 # =====================================================
-# ANTI-NUKE + ANTI-RAID KORUMASI
+# ANTI-NUKE + ANTI-RAID
 # =====================================================
-RAID_JOIN_LIMIT = 6        # Bu kadar üye...
-RAID_WINDOW = 10           # ...bu kadar saniyede girerse raid sayılır
-RAID_MODE_SECONDS = 600    # Raid modu süresi (10 dk)
+RAID_JOIN_LIMIT = 6        # this many joins...
+RAID_WINDOW = 10           # ...within this many seconds = raid
+RAID_MODE_SECONDS = 600    # raid mode length (10 min)
 
-# (isim, limit, saniye): bir kişi bu sürede limiti aşarsa cezalandırılır
+# (label, limit, seconds): exceeding the limit in that time gets the executor punished
 NUKE_LIMITS = {
-    discord.AuditLogAction.channel_delete: ("kanal silme", 3, 10),
-    discord.AuditLogAction.channel_create: ("kanal oluşturma", 6, 10),
-    discord.AuditLogAction.role_delete: ("rol silme", 3, 10),
-    discord.AuditLogAction.role_create: ("rol oluşturma", 6, 10),
-    discord.AuditLogAction.ban: ("üye yasaklama", 4, 10),
-    discord.AuditLogAction.kick: ("üye atma", 4, 10),
-    discord.AuditLogAction.webhook_create: ("webhook oluşturma", 3, 10),
+    discord.AuditLogAction.channel_delete: ("channel deletions", 3, 10),
+    discord.AuditLogAction.channel_create: ("channel creations", 6, 10),
+    discord.AuditLogAction.role_delete: ("role deletions", 3, 10),
+    discord.AuditLogAction.role_create: ("role creations", 6, 10),
+    discord.AuditLogAction.ban: ("member bans", 4, 10),
+    discord.AuditLogAction.kick: ("member kicks", 4, 10),
+    discord.AuditLogAction.webhook_create: ("webhook creations", 3, 10),
 }
 
 nuke_tracker = defaultdict(list)
@@ -548,7 +638,7 @@ join_tracker = defaultdict(list)
 raid_until = {}
 
 def is_safe_user(guild, user_id):
-    """Sunucu sahibi, botun kendisi ve güvenli listedekiler cezalandırılmaz."""
+    """Server owner, the bot itself and trusted users are never punished."""
     if user_id == guild.owner_id or user_id == bot.user.id:
         return True
     return user_id in gcfg(guild.id).get("trusted", [])
@@ -568,24 +658,24 @@ async def punish_executor(guild, user, reason):
     results = []
     try:
         await guild.ban(user, reason=f"Anti-Nuke: {reason}"[:500])
-        results.append("Yasaklandı")
+        results.append("Banned")
     except Exception:
-        results.append("Yasaklanamadı")
+        results.append("Could not ban")
         member = guild.get_member(user.id)
         if member:
             removable = [r for r in member.roles if not r.is_default() and not r.managed and r < guild.me.top_role]
             try:
                 if removable:
                     await member.remove_roles(*removable, reason="Anti-Nuke")
-                    results.append("Rolleri alındı")
+                    results.append("Roles removed")
             except Exception:
-                results.append("Roller alınamadı")
+                results.append("Could not remove roles")
     return ", ".join(results)
 
-# --- Nuke sonrası geri yükleme ---
-deleted_by = defaultdict(list)   # (guild_id, kullanıcı_id) -> [(tür, id, zaman)]
-channel_cache = {}               # silinen kanal bilgileri
-role_cache = {}                  # silinen rol bilgileri
+# --- Restore after a nuke ---
+deleted_by = defaultdict(list)   # (guild_id, user_id) -> [(kind, id, time)]
+channel_cache = {}
+role_cache = {}
 restored_ids = set()
 
 def snapshot_channel(channel):
@@ -617,7 +707,7 @@ def build_overwrites(guild, ow_list, role_map):
     return result
 
 async def restore_after_nuke(guild, user_id):
-    """Saldırganın sildiği kanal ve rolleri yeniden oluşturur. (kanal sayısı, rol sayısı) döner."""
+    """Recreates channels and roles deleted by the attacker. Returns (channels, roles)."""
     t = time.time()
     items = [x for x in deleted_by.get((guild.id, user_id), [])
              if t - x[2] < 300 and x[1] not in restored_ids]
@@ -627,7 +717,6 @@ async def restore_after_nuke(guild, user_id):
         restored_ids.add(i)
     role_map, r_count, c_count = {}, 0, 0
 
-    # Önce roller
     for kind, i, _ in items:
         if kind != "role" or i not in role_cache:
             continue
@@ -636,13 +725,12 @@ async def restore_after_nuke(guild, user_id):
             new = await guild.create_role(
                 name=info["name"], permissions=discord.Permissions(info["permissions"]),
                 colour=discord.Colour(info["color"]), hoist=info["hoist"],
-                mentionable=info["mentionable"], reason="Anti-Nuke: silinen rol geri yüklendi")
+                mentionable=info["mentionable"], reason="Anti-Nuke: deleted role restored")
             role_map[i] = new
             r_count += 1
         except Exception as ex:
-            print("Rol geri yüklenemedi:", ex)
+            print("Could not restore role:", ex)
 
-    # Sonra kanallar (önce kategoriler)
     infos = [channel_cache[i] for k, i, _ in items if k == "channel" and i in channel_cache]
     infos.sort(key=lambda x: 0 if x["kind"] == "category" else 1)
     cat_map = {}
@@ -654,33 +742,33 @@ async def restore_after_nuke(guild, user_id):
                 found = guild.get_channel(info["category_id"])
                 category = found if isinstance(found, discord.CategoryChannel) else None
             if info["kind"] == "category":
-                ch = await guild.create_category(info["name"], overwrites=ow, reason="Anti-Nuke: geri yüklendi")
+                ch = await guild.create_category(info["name"], overwrites=ow, reason="Anti-Nuke: restored")
                 cat_map[info["id"]] = ch
             elif info["kind"] == "text":
                 ch = await guild.create_text_channel(
                     info["name"], category=category, topic=info.get("topic"), nsfw=info.get("nsfw", False),
-                    slowmode_delay=info.get("slowmode", 0), overwrites=ow, reason="Anti-Nuke: geri yüklendi")
+                    slowmode_delay=info.get("slowmode", 0), overwrites=ow, reason="Anti-Nuke: restored")
             else:
                 ch = await guild.create_voice_channel(
                     info["name"], category=category,
                     bitrate=min(info.get("bitrate", 64000), guild.bitrate_limit),
-                    user_limit=info.get("user_limit", 0), overwrites=ow, reason="Anti-Nuke: geri yüklendi")
+                    user_limit=info.get("user_limit", 0), overwrites=ow, reason="Anti-Nuke: restored")
             try:
                 await ch.edit(position=info["position"])
             except Exception:
                 pass
             c_count += 1
         except Exception as ex:
-            print("Kanal geri yüklenemedi:", ex)
+            print("Could not restore channel:", ex)
     return c_count, r_count
 
 async def late_restore(guild, user_id):
-    """Saldırgan banlandıktan sonra gecikmeli gelen silmeleri de geri yükler."""
+    """Restores deletions that arrive late, after the attacker was banned."""
     await asyncio.sleep(6)
     c, r = await restore_after_nuke(guild, user_id)
     if c or r:
-        e = log_embed("♻️ Anti-Nuke: Ek Geri Yükleme", discord.Color.green())
-        e.add_field(name="Sonuç", value=f"{c} kanal, {r} rol yeniden oluşturuldu", inline=False)
+        e = log_embed("♻️ Anti-Nuke: Extra Restore", C.OK)
+        e.add_field(name="Result", value=f"{c} channels, {r} roles recreated", inline=False)
         await send_log(guild, e)
 
 @bot.event
@@ -690,21 +778,21 @@ async def on_audit_log_entry_create(entry):
         return
     cfg = gcfg(guild.id)
 
-    # --- Yetkisiz bot ekleme koruması ---
+    # --- Unauthorized bot protection ---
     if entry.action == discord.AuditLogAction.bot_add:
         if cfg.get("antibot", True) and not is_safe_user(guild, entry.user.id):
             target_id = getattr(entry.target, "id", None)
             kicked = False
             if target_id:
                 try:
-                    await guild.kick(discord.Object(id=target_id), reason="Anti-Bot: yetkisiz bot ekleme")
+                    await guild.kick(discord.Object(id=target_id), reason="Anti-Bot: unauthorized bot")
                     kicked = True
                 except Exception:
                     pass
-            e = log_embed("🤖 Yetkisiz Bot Ekleme Engellendi", discord.Color.red())
-            e.add_field(name="Ekleyen", value=f"{entry.user.mention} ({entry.user.id})", inline=False)
+            e = log_embed("🤖 Unauthorized Bot Blocked", C.ERR)
+            e.add_field(name="Added by", value=f"{entry.user.mention} (`{entry.user.id}`)", inline=False)
             e.add_field(name="Bot", value=f"<@{target_id}>" if target_id else "?", inline=True)
-            e.add_field(name="Sonuç", value="Bot atıldı" if kicked else "Bot atılamadı, elle kontrol et!", inline=True)
+            e.add_field(name="Result", value="Bot kicked" if kicked else "Could not kick, check manually!", inline=True)
             await notify_owner(guild, e)
         return
 
@@ -732,20 +820,20 @@ async def on_audit_log_entry_create(entry):
     if t - nuke_punished.get(pkey, 0) < 60:
         return
     nuke_punished[pkey] = t
-    result = await punish_executor(guild, entry.user, f"{secs} sn içinde {count}+ {name}")
-    e = log_embed("🚨 ANTI-NUKE: Saldırı Engellendi", discord.Color.red())
-    e.add_field(name="Kişi", value=f"{entry.user.mention} ({entry.user.id})", inline=False)
-    e.add_field(name="Sebep", value=f"{secs} saniyede {count}+ {name}", inline=False)
-    e.add_field(name="Uygulanan Ceza", value=result, inline=False)
+    result = await punish_executor(guild, entry.user, f"{count}+ {name} in {secs}s")
+    e = log_embed("🚨 ANTI-NUKE: Attack Blocked", C.ERR)
+    e.add_field(name="User", value=f"{entry.user.mention} (`{entry.user.id}`)", inline=False)
+    e.add_field(name="Reason", value=f"{count}+ {name} in {secs} seconds", inline=False)
+    e.add_field(name="Punishment", value=result, inline=False)
     r_ch, r_roles = await restore_after_nuke(guild, entry.user.id)
     if r_ch or r_roles:
-        e.add_field(name="Geri Yükleme", value=f"{r_ch} kanal, {r_roles} rol yeniden oluşturuldu", inline=False)
+        e.add_field(name="Restore", value=f"{r_ch} channels, {r_roles} roles recreated", inline=False)
     await notify_owner(guild, e)
     asyncio.create_task(late_restore(guild, entry.user.id))
 
 async def kick_member(member, reason):
     try:
-        await member.send(f"**{member.guild.name}** sunucusuna şu an giriş yapılamıyor ({reason}). Daha sonra tekrar dene.")
+        await member.send(f"You can't join **{member.guild.name}** right now ({reason}). Please try again later.")
     except Exception:
         pass
     try:
@@ -755,31 +843,28 @@ async def kick_member(member, reason):
         return False
 
 async def antiraid_check(member):
-    """Üye atıldıysa True döner."""
+    """Returns True if the member was kicked."""
     guild = member.guild
     cfg = gcfg(guild.id)
     if not cfg.get("antiraid", True) or member.bot or is_safe_user(guild, member.id):
         return False
     t = time.time()
 
-    # Yeni hesap filtresi
     min_age = cfg.get("min_age", 0)
     if min_age > 0:
         age_days = (now() - member.created_at).days
         if age_days < min_age:
-            await kick_member(member, f"hesap {min_age} günden yeni olmalı")
-            e = log_embed("🛡️ Anti-Raid: Yeni Hesap Engellendi", discord.Color.orange())
-            e.add_field(name="Üye", value=f"{member} ({member.id})", inline=False)
-            e.add_field(name="Hesap Yaşı", value=f"{age_days} gün", inline=True)
+            await kick_member(member, f"accounts must be at least {min_age} days old")
+            e = log_embed("🛡️ Anti-Raid: New Account Blocked", C.ORANGE)
+            e.add_field(name="Member", value=f"{member} (`{member.id}`)", inline=False)
+            e.add_field(name="Account Age", value=f"{age_days} days", inline=True)
             await send_log(guild, e)
             return True
 
-    # Raid modu aktifse herkes engellenir
     if in_raid_mode(guild.id):
-        await kick_member(member, "sunucu şu an raid korumasında")
+        await kick_member(member, "the server is under raid protection")
         return True
 
-    # Ani katılım patlaması
     recent = [x for x in join_tracker[guild.id] if t - x[0] < RAID_WINDOW] + [(t, member.id)]
     join_tracker[guild.id] = recent
     if len(recent) >= RAID_JOIN_LIMIT:
@@ -788,12 +873,12 @@ async def antiraid_check(member):
         kicked = 0
         for _, uid in recent:
             m = guild.get_member(uid)
-            if m and await kick_member(m, "toplu giriş algılandı"):
+            if m and await kick_member(m, "mass join detected"):
                 kicked += 1
-        e = log_embed("🚨 ANTI-RAID: Raid Algılandı", discord.Color.red())
-        e.add_field(name="Durum", value=f"{RAID_WINDOW} saniyede {len(recent)} üye girdi", inline=False)
-        e.add_field(name="Atılan Üye", value=str(kicked), inline=True)
-        e.add_field(name="Raid Modu", value=f"{RAID_MODE_SECONDS // 60} dk boyunca yeni girişler engellenecek", inline=False)
+        e = log_embed("🚨 ANTI-RAID: Raid Detected", C.ERR)
+        e.add_field(name="Status", value=f"{len(recent)} members joined in {RAID_WINDOW} seconds", inline=False)
+        e.add_field(name="Kicked", value=str(kicked), inline=True)
+        e.add_field(name="Raid Mode", value=f"New joins blocked for {RAID_MODE_SECONDS // 60} min", inline=False)
         await notify_owner(guild, e)
         return True
     return False
@@ -801,139 +886,146 @@ async def antiraid_check(member):
 def owner_check(interaction):
     return interaction.user.id == interaction.guild.owner_id
 
-@bot.tree.command(name="koruma", description="Anti-Nuke, Anti-Bot ve Anti-Raid korumalarını açar/kapatır (sadece sunucu sahibi).")
-@app_commands.guild_only()
-@app_commands.describe(feature="Koruma türü", enabled="Açık mı?")
-@app_commands.choices(feature=[
-    app_commands.Choice(name="Anti-Nuke (toplu silme/ban saldırısı)", value="antinuke"),
-    app_commands.Choice(name="Anti-Bot (yetkisiz bot ekleme)", value="antibot"),
-    app_commands.Choice(name="Anti-Raid (toplu giriş)", value="antiraid"),
-])
-async def koruma(interaction: discord.Interaction, feature: app_commands.Choice[str], enabled: bool):
+async def owner_toggle(interaction, key, label, enabled):
     if not owner_check(interaction):
-        return await interaction.response.send_message("Bu komutu sadece sunucu sahibi kullanabilir.", ephemeral=True)
-    gcfg(interaction.guild.id)[feature.value] = enabled
+        return await reply(interaction, "Only the server owner can use this command.", "err")
+    gcfg(interaction.guild.id)[key] = enabled
     mark()
-    await interaction.response.send_message(f"**{feature.name}** {'açıldı ✅' if enabled else 'kapatıldı ❌'}", ephemeral=True)
+    await reply(interaction, f"**{label}** is now **{'enabled' if enabled else 'disabled'}**.", "ok" if enabled else "warn")
 
-@bot.tree.command(name="antiraid-ayar", description="Yeni hesapların girişini engelle (kaç günden yeni hesaplar atılsın, 0 = kapalı).")
+@bot.tree.command(name="antinuke", description="Turn Anti-Nuke (mass delete/ban protection) on or off. Owner only.")
+@app_commands.guild_only()
+async def antinuke(interaction: discord.Interaction, enabled: bool):
+    await owner_toggle(interaction, "antinuke", "Anti-Nuke", enabled)
+
+@bot.tree.command(name="antibot", description="Turn Anti-Bot (blocks unauthorized bot adds) on or off. Owner only.")
+@app_commands.guild_only()
+async def antibot(interaction: discord.Interaction, enabled: bool):
+    await owner_toggle(interaction, "antibot", "Anti-Bot", enabled)
+
+@bot.tree.command(name="antiraid", description="Turn Anti-Raid (mass join protection) on or off. Owner only.")
+@app_commands.guild_only()
+async def antiraid(interaction: discord.Interaction, enabled: bool):
+    await owner_toggle(interaction, "antiraid", "Anti-Raid", enabled)
+
+@bot.tree.command(name="min-account-age", description="Kick accounts newer than this many days on join (0 = off).")
 @app_commands.guild_only()
 @app_commands.checks.has_permissions(administrator=True)
-async def antiraid_ayar(interaction: discord.Interaction, min_account_days: app_commands.Range[int, 0, 365]):
-    gcfg(interaction.guild.id)["min_age"] = min_account_days
+async def min_account_age(interaction: discord.Interaction, days: app_commands.Range[int, 0, 365]):
+    gcfg(interaction.guild.id)["min_age"] = days
     mark()
-    txt = "kapatıldı" if min_account_days == 0 else f"{min_account_days} günden yeni hesaplar sunucuya giremeyecek"
-    await interaction.response.send_message(f"Yeni hesap filtresi: {txt}.", ephemeral=True)
+    txt = "disabled" if days == 0 else f"accounts younger than **{days} days** can't join"
+    await reply(interaction, f"New account filter: {txt}.")
 
-@bot.tree.command(name="raid-modu", description="Raid modunu elle açar veya kapatır.")
+@bot.tree.command(name="raid-mode", description="Manually turn raid mode on or off.")
 @app_commands.guild_only()
-@app_commands.describe(enabled="Açık mı?", minutes="Kaç dakika sürsün (açarken)")
+@app_commands.describe(enabled="Enable it?", minutes="How long it lasts when enabling")
 @app_commands.checks.has_permissions(administrator=True)
-async def raid_modu(interaction: discord.Interaction, enabled: bool, minutes: app_commands.Range[int, 1, 1440] = 10):
+async def raid_mode(interaction: discord.Interaction, enabled: bool, minutes: app_commands.Range[int, 1, 1440] = 10):
     if enabled:
         raid_until[interaction.guild.id] = time.time() + minutes * 60
-        await interaction.response.send_message(f"🚨 Raid modu {minutes} dakika açıldı. Yeni girişler engellenecek.", ephemeral=True)
+        await reply(interaction, f"🚨 Raid mode enabled for **{minutes} minutes**. New joins will be blocked.", "warn")
     else:
         raid_until.pop(interaction.guild.id, None)
-        await interaction.response.send_message("✅ Raid modu kapatıldı.", ephemeral=True)
+        await reply(interaction, "Raid mode disabled.")
 
-@bot.tree.command(name="guvenli-ekle", description="Kullanıcıyı koruma sisteminden muaf tutar (sadece sunucu sahibi).")
+@bot.tree.command(name="trust-add", description="Exempt a user from the protection systems. Owner only.")
 @app_commands.guild_only()
-async def guvenli_ekle(interaction: discord.Interaction, user: discord.User):
+async def trust_add(interaction: discord.Interaction, user: discord.User):
     if not owner_check(interaction):
-        return await interaction.response.send_message("Bu komutu sadece sunucu sahibi kullanabilir.", ephemeral=True)
+        return await reply(interaction, "Only the server owner can use this command.", "err")
     trusted = gcfg(interaction.guild.id).setdefault("trusted", [])
     if user.id not in trusted:
         trusted.append(user.id)
         mark()
-    await interaction.response.send_message(f"{user.mention} güvenli listeye eklendi.", ephemeral=True)
+    await reply(interaction, f"{user.mention} was added to the trusted list.")
 
-@bot.tree.command(name="guvenli-sil", description="Kullanıcıyı güvenli listeden çıkarır (sadece sunucu sahibi).")
+@bot.tree.command(name="trust-remove", description="Remove a user from the trusted list. Owner only.")
 @app_commands.guild_only()
-async def guvenli_sil(interaction: discord.Interaction, user: discord.User):
+async def trust_remove(interaction: discord.Interaction, user: discord.User):
     if not owner_check(interaction):
-        return await interaction.response.send_message("Bu komutu sadece sunucu sahibi kullanabilir.", ephemeral=True)
+        return await reply(interaction, "Only the server owner can use this command.", "err")
     trusted = gcfg(interaction.guild.id).setdefault("trusted", [])
     if user.id in trusted:
         trusted.remove(user.id)
         mark()
-    await interaction.response.send_message(f"{user.mention} güvenli listeden çıkarıldı.", ephemeral=True)
+    await reply(interaction, f"{user.mention} was removed from the trusted list.")
 
-@bot.tree.command(name="guvenlik-durum", description="Koruma sistemlerinin durumunu gösterir.")
+@bot.tree.command(name="security-status", description="Show the status of all protection systems.")
 @app_commands.guild_only()
 @app_commands.checks.has_permissions(administrator=True)
-async def guvenlik_durum(interaction: discord.Interaction):
+async def security_status(interaction: discord.Interaction):
     cfg = gcfg(interaction.guild.id)
-    def st(k):
-        return "✅ Açık" if cfg.get(k, True) else "❌ Kapalı"
-    embed = discord.Embed(title="🛡️ Güvenlik Durumu", color=discord.Color.blurple())
+    def st(k, default=True):
+        return "🟢 On" if cfg.get(k, default) else "🔴 Off"
+    embed = make_embed("🛡️ Security Status", "Current state of every protection module.", C.MAIN)
     embed.add_field(name="Anti-Nuke", value=st("antinuke"), inline=True)
     embed.add_field(name="Anti-Bot", value=st("antibot"), inline=True)
     embed.add_field(name="Anti-Raid", value=st("antiraid"), inline=True)
     age = cfg.get("min_age", 0)
-    embed.add_field(name="Yeni Hesap Filtresi", value=f"{age} gün" if age else "Kapalı", inline=True)
-    embed.add_field(name="Raid Modu", value="🚨 AKTİF" if in_raid_mode(interaction.guild.id) else "Kapalı", inline=True)
+    embed.add_field(name="Account Age Filter", value=f"{age} days" if age else "Off", inline=True)
+    embed.add_field(name="Raid Mode", value="🚨 ACTIVE" if in_raid_mode(interaction.guild.id) else "Off", inline=True)
+    embed.add_field(name="Spam", value=st("am_spam", False), inline=True)
+    embed.add_field(name="Invite Block", value=st("am_invite", False), inline=True)
+    embed.add_field(name="Bad Words", value=st("am_badwords", False), inline=True)
+    embed.add_field(name="Mass Mentions", value=st("am_mention", False), inline=True)
     trusted = cfg.get("trusted", [])
-    embed.add_field(name="Güvenli Kullanıcılar", value=" ".join(f"<@{u}>" for u in trusted) or "Yok (sadece sunucu sahibi)", inline=False)
+    embed.add_field(name="Trusted Users", value=" ".join(f"<@{u}>" for u in trusted) or "None (server owner only)", inline=False)
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 # =====================================================
 # AUTOMOD
 # =====================================================
 async def run_automod(message):
-    """Mesaj silindiyse True döner."""
+    """Returns True if the message was deleted."""
     if message.author.guild_permissions.manage_messages:
         return False
     cfg = gcfg(message.guild.id)
     content = message.content.lower()
     in_partner = PARTNER_KEYWORD in message.channel.name.lower()
 
-    # Davet linki engeli (partner kanalı hariç)
     if cfg.get("am_invite") and not in_partner:
         if "discord.gg/" in content or "discord.com/invite/" in content:
             try:
                 await message.delete()
-                await message.channel.send(f"{message.author.mention} bu kanalda davet linki paylaşamazsın.", delete_after=6)
+                await message.channel.send(f"{message.author.mention} you can't post invite links here.", delete_after=6)
             except Exception:
                 pass
-            e = log_embed("🛡️ Automod: Davet Linki", discord.Color.orange())
-            e.add_field(name="Üye", value=message.author.mention, inline=True)
-            e.add_field(name="Kanal", value=message.channel.mention, inline=True)
+            e = log_embed("🛡️ Automod: Invite Link", C.ORANGE)
+            e.add_field(name="Member", value=message.author.mention, inline=True)
+            e.add_field(name="Channel", value=message.channel.mention, inline=True)
             await send_log(message.guild, e)
             return True
 
-    # Küfür filtresi
     if cfg.get("am_badwords"):
         words = cfg.get("badwords", [])
         if any(w in content for w in words):
             try:
                 await message.delete()
-                await message.channel.send(f"{message.author.mention} lütfen küfür etme.", delete_after=6)
+                await message.channel.send(f"{message.author.mention} please watch your language.", delete_after=6)
             except Exception:
                 pass
-            e = log_embed("🛡️ Automod: Küfür Filtresi", discord.Color.orange())
-            e.add_field(name="Üye", value=message.author.mention, inline=True)
-            e.add_field(name="Kanal", value=message.channel.mention, inline=True)
+            e = log_embed("🛡️ Automod: Bad Word", C.ORANGE)
+            e.add_field(name="Member", value=message.author.mention, inline=True)
+            e.add_field(name="Channel", value=message.channel.mention, inline=True)
             await send_log(message.guild, e)
             return True
 
-    # Toplu etiket koruması
     if cfg.get("am_mention"):
         mention_count = len({m.id for m in message.mentions}) + len(message.role_mentions)
         if mention_count >= 5:
             try:
                 await message.delete()
-                await message.author.timeout(datetime.timedelta(minutes=10), reason="Automod: toplu etiket")
-                await message.channel.send(f"{message.author.mention} toplu etiket yaptığın için 10 dakika susturuldun.", delete_after=8)
+                await message.author.timeout(datetime.timedelta(minutes=10), reason="Automod: mass mention")
+                await message.channel.send(f"{message.author.mention} was timed out for 10 minutes (mass mention).", delete_after=8)
             except Exception:
                 pass
-            e = log_embed("🛡️ Automod: Toplu Etiket", discord.Color.orange())
-            e.add_field(name="Üye", value=message.author.mention, inline=True)
-            e.add_field(name="Ceza", value="10 dk timeout", inline=True)
+            e = log_embed("🛡️ Automod: Mass Mention", C.ORANGE)
+            e.add_field(name="Member", value=message.author.mention, inline=True)
+            e.add_field(name="Punishment", value="10 min timeout", inline=True)
             await send_log(message.guild, e)
             return True
 
-    # Spam koruması
     if cfg.get("am_spam"):
         key = (message.guild.id, message.author.id)
         t = time.time()
@@ -941,19 +1033,18 @@ async def run_automod(message):
         if len(spam_tracker[key]) >= SPAM_LIMIT:
             spam_tracker[key] = []
             try:
-                await message.author.timeout(datetime.timedelta(minutes=5), reason="Automod: Spam")
-                await message.channel.send(f"{message.author.mention} spam yaptığın için 5 dakika susturuldun.", delete_after=8)
+                await message.author.timeout(datetime.timedelta(minutes=5), reason="Automod: spam")
+                await message.channel.send(f"{message.author.mention} was timed out for 5 minutes (spam).", delete_after=8)
             except Exception:
                 pass
-            e = log_embed("🛡️ Automod: Spam", discord.Color.orange())
-            e.add_field(name="Üye", value=message.author.mention, inline=True)
-            e.add_field(name="Ceza", value="5 dk timeout", inline=True)
+            e = log_embed("🛡️ Automod: Spam", C.ORANGE)
+            e.add_field(name="Member", value=message.author.mention, inline=True)
+            e.add_field(name="Punishment", value="5 min timeout", inline=True)
             await send_log(message.guild, e)
-            return False
     return False
 
 # =====================================================
-# ON MESSAGE (AFK + AUTOMOD + PARTNER + XP)
+# ON MESSAGE (AFK + AUTOMOD + PARTNER)
 # =====================================================
 @bot.event
 async def on_message(message):
@@ -963,21 +1054,21 @@ async def on_message(message):
     gid = str(message.guild.id)
     uid = str(message.author.id)
 
-    # --- AFK sistemi ---
+    # --- AFK ---
     afk = db["afk"].setdefault(gid, {})
     if uid in afk:
         del afk[uid]
         mark()
-        await message.channel.send(f"👋 Hoş geldin {message.author.mention}, AFK modundan çıkarıldın.", delete_after=8)
+        await message.channel.send(f"👋 Welcome back {message.author.mention}, your AFK status was removed.", delete_after=8)
     for m in message.mentions:
         if str(m.id) in afk:
-            await message.channel.send(f"💤 **{m.display_name}** şu an AFK: {afk[str(m.id)]}", delete_after=10)
+            await message.channel.send(f"💤 **{m.display_name}** is AFK: {afk[str(m.id)]}", delete_after=10)
 
     # --- Automod ---
     if await run_automod(message):
         return
 
-    # --- Partner sistemi ---
+    # --- Partner system ---
     if PARTNER_KEYWORD in message.channel.name.lower():
         content = message.content.lower()
         if "discord.gg/" in content or "discord.com/invite/" in content:
@@ -996,7 +1087,7 @@ async def on_message(message):
             data["total"] += 1
             save_partner_data(data)
 
-            embed = discord.Embed(color=discord.Color.green(), timestamp=now())
+            embed = discord.Embed(color=C.OK, timestamp=now())
             embed.set_author(name="Partner Record", icon_url=message.author.display_avatar.url)
             embed.description = f"| {message.author.mention} sent a partner message!"
             embed.add_field(name="📅 Today", value=f"{data['daily']} partner", inline=False)
@@ -1006,37 +1097,12 @@ async def on_message(message):
             try:
                 await message.channel.send(embed=embed)
             except Exception as e:
-                print("Partner mesajı gönderilemedi:", e)
-
-    # --- XP / Seviye sistemi ---
-    key = (message.guild.id, message.author.id)
-    t = time.time()
-    if t - last_xp_time.get(key, 0) >= XP_COOLDOWN:
-        last_xp_time[key] = t
-        xp_table = db["xp"].setdefault(gid, {})
-        old = xp_table.get(uid, 0)
-        new = old + random.randint(15, 25)
-        xp_table[uid] = new
-        mark()
-        old_lvl, new_lvl = level_from_xp(old), level_from_xp(new)
-        if new_lvl > old_lvl:
-            try:
-                await message.channel.send(f"🎉 {message.author.mention} seviye atladı! Yeni seviye: **{new_lvl}**")
-            except Exception:
-                pass
-            for lvl, rid in db["level_roles"].get(gid, {}).items():
-                if int(lvl) <= new_lvl:
-                    role = message.guild.get_role(rid)
-                    if role and role not in message.author.roles:
-                        try:
-                            await message.author.add_roles(role, reason="Seviye ödülü")
-                        except Exception:
-                            pass
+                print("Could not send partner message:", e)
 
     await bot.process_commands(message)
 
 # =====================================================
-# BUTON ETKİLEŞİMLERİ (Ticket + Rol paneli)
+# BUTTON INTERACTIONS (Tickets + Role panel)
 # =====================================================
 @bot.event
 async def on_interaction(interaction: discord.Interaction):
@@ -1051,14 +1117,14 @@ async def on_interaction(interaction: discord.Interaction):
         elif cid.startswith("rp:"):
             await handle_role_button(interaction, int(cid.split(":")[1]))
     except Exception as e:
-        print("Buton hatası:", e)
+        print("Button error:", e)
 
 async def handle_ticket_open(interaction):
     guild, user = interaction.guild, interaction.user
     cfg = gcfg(guild.id)
     for ch in guild.text_channels:
         if ch.topic == f"ticket:{user.id}":
-            return await interaction.response.send_message(f"Zaten açık bir ticket'ın var: {ch.mention}", ephemeral=True)
+            return await reply(interaction, f"You already have an open ticket: {ch.mention}", "warn")
 
     overwrites = {
         guild.default_role: discord.PermissionOverwrite(view_channel=False),
@@ -1074,181 +1140,184 @@ async def handle_ticket_open(interaction):
         name=f"ticket-{user.name}"[:90], category=category,
         overwrites=overwrites, topic=f"ticket:{user.id}"
     )
-    embed = discord.Embed(
-        title="🎫 Destek Talebi",
-        description=f"Merhaba {user.mention}! Sorununu yaz, yetkililer en kısa sürede ilgilenecek.\nKapatmak için aşağıdaki butonu kullan.",
-        color=discord.Color.blurple(), timestamp=now()
-    )
+    embed = make_embed(
+        "🎫 Support Ticket",
+        f"Hello {user.mention}! Describe your issue and a staff member will help you shortly.\nUse the button below to close this ticket.",
+        C.MAIN)
     view = discord.ui.View(timeout=None)
-    view.add_item(discord.ui.Button(label="Ticket'ı Kapat", style=discord.ButtonStyle.danger, emoji="🔒", custom_id="ticket_close"))
+    view.add_item(discord.ui.Button(label="Close Ticket", style=discord.ButtonStyle.danger, emoji="🔒", custom_id="ticket_close"))
     ping = staff.mention if staff else ""
     await channel.send(content=f"{user.mention} {ping}", embed=embed, view=view,
                        allowed_mentions=discord.AllowedMentions(users=True, roles=True))
-    await interaction.response.send_message(f"Ticket açıldı: {channel.mention}", ephemeral=True)
+    await reply(interaction, f"Ticket opened: {channel.mention}")
 
-    e = log_embed("🎫 Ticket Açıldı", discord.Color.green())
-    e.add_field(name="Üye", value=user.mention, inline=True)
-    e.add_field(name="Kanal", value=channel.mention, inline=True)
+    e = log_embed("🎫 Ticket Opened", C.OK)
+    e.add_field(name="Member", value=user.mention, inline=True)
+    e.add_field(name="Channel", value=channel.mention, inline=True)
     await send_log(guild, e)
 
 async def handle_ticket_close(interaction):
     channel = interaction.channel
     if not channel.topic or not channel.topic.startswith("ticket:"):
-        return await interaction.response.send_message("Bu bir ticket kanalı değil.", ephemeral=True)
+        return await reply(interaction, "This is not a ticket channel.", "err")
     owner_id = int(channel.topic.split(":")[1])
     if interaction.user.id != owner_id and not interaction.user.guild_permissions.manage_channels:
-        return await interaction.response.send_message("Bu ticket'ı kapatma yetkin yok.", ephemeral=True)
-    await interaction.response.send_message("🔒 Ticket 5 saniye içinde kapatılıyor...")
-    e = log_embed("🔒 Ticket Kapatıldı", discord.Color.red())
-    e.add_field(name="Kanal", value=channel.name, inline=True)
-    e.add_field(name="Kapatan", value=interaction.user.mention, inline=True)
+        return await reply(interaction, "You can't close this ticket.", "err")
+    await reply(interaction, "🔒 This ticket will be closed in 5 seconds...", "info", ephemeral=False)
+    e = log_embed("🔒 Ticket Closed", C.ERR)
+    e.add_field(name="Channel", value=channel.name, inline=True)
+    e.add_field(name="Closed by", value=interaction.user.mention, inline=True)
     await send_log(interaction.guild, e)
     await asyncio.sleep(5)
     try:
-        await channel.delete(reason=f"Ticket kapatıldı: {interaction.user}")
+        await channel.delete(reason=f"Ticket closed: {interaction.user}")
     except Exception:
         pass
 
 async def handle_role_button(interaction, role_id):
     role = interaction.guild.get_role(role_id)
     if not role:
-        return await interaction.response.send_message("Bu rol artık mevcut değil.", ephemeral=True)
+        return await reply(interaction, "This role no longer exists.", "err")
     member = interaction.user
     if is_dangerous_role(role):
-        return await interaction.response.send_message("Bu rol yetkili bir rol olduğu için panelden alınamaz.", ephemeral=True)
+        return await reply(interaction, "This role has staff permissions and can't be taken from the panel.", "err")
     try:
         if role in member.roles:
-            await member.remove_roles(role, reason="Rol paneli")
-            await interaction.response.send_message(f"❌ {role.mention} rolü senden alındı.", ephemeral=True)
+            await member.remove_roles(role, reason="Role panel")
+            await reply(interaction, f"{role.mention} was removed from you.", "warn")
         else:
-            await member.add_roles(role, reason="Rol paneli")
-            await interaction.response.send_message(f"✅ {role.mention} rolü verildi.", ephemeral=True)
+            await member.add_roles(role, reason="Role panel")
+            await reply(interaction, f"{role.mention} was given to you.")
     except discord.Forbidden:
-        await interaction.response.send_message("Bu rolü verme yetkim yok (rolüm bu rolün altında olabilir).", ephemeral=True)
+        await reply(interaction, "I can't manage this role (my role may be below it).", "err")
 
 # =====================================================
-# HATA YÖNETİMİ
+# ERROR HANDLING
 # =====================================================
 @bot.tree.error
 async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
     if isinstance(error, app_commands.MissingPermissions):
-        msg = "Bu komutu kullanmak için yetkin yok."
+        msg = "You don't have permission to use this command."
+    elif isinstance(error, app_commands.CommandInvokeError) and isinstance(error.original, discord.Forbidden):
+        msg = "I don't have enough permissions or my role is too low for that."
     else:
-        msg = "Bir hata oluştu. Lütfen daha sonra tekrar dene."
+        msg = "Something went wrong. Please try again later."
         print(error)
-    if interaction.response.is_done():
-        await interaction.followup.send(msg, ephemeral=True)
-    else:
-        await interaction.response.send_message(msg, ephemeral=True)
+    try:
+        await reply(interaction, msg, "err")
+    except Exception:
+        pass
 
 # =====================================================
-# YARDIM MENÜSÜ (/help) - açılır menülü
+# HELP MENU (/help) - Turkish / English
 # =====================================================
-HELP_PAGES = {
-    "🏠 Ana Sayfa": "Aşağıdaki menüden bir kategori seç.\n\n🛡️ Moderasyon\n⚠️ Uyarı Sistemi\n💬 Sohbet ve Bilgi\n⚙️ Kurulum\n🚨 Koruma\n🤖 Automod\n⭐ Seviye Sistemi\n🎁 Etkinlik\n🎲 Eğlence ve Araçlar",
-    "🛡️ Moderasyon": (
-        "`/ban` - Kullanıcıyı kalıcı yasaklar.\n"
-        "`/tempban` - Süreli yasaklar.\n"
-        "`/unban` - Yasak kaldırma.\n"
-        "`/kick` - Kullanıcıyı atar.\n"
-        "`/mute` / `/tempmute` - Susturma işlemleri.\n"
-        "`/unmute` - Susturmayı kaldırır.\n"
-        "`/role-add` / `/role-remove` - Rol verir / alır.\n"
-        "`/lock` / `/unlock` - Kanalı kilitler / açar."
-    ),
-    "⚠️ Uyarı Sistemi": (
-        "`/warn` - Kullanıcıya uyarı verir.\n"
-        "`/infractions` - Uyarı geçmişini gösterir.\n"
-        "`/unwarn` - Tek bir uyarıyı siler.\n"
-        "`/clear-all-infractions` - Tüm uyarıları temizler.\n"
-        f"Not: {AUTO_TIMEOUT_WARNS} uyarıda otomatik {AUTO_TIMEOUT_MINUTES} dk timeout uygulanır."
-    ),
-    "💬 Sohbet ve Bilgi": (
-        "`/clear` - Toplu mesaj siler.\n"
-        "`/slowmode` - Yavaş mod ayarlar.\n"
-        "`/user-info` - Kullanıcı bilgisi.\n"
-        "`/role-info` - Rol bilgisi.\n"
-        "`/server-info` - Sunucu bilgisi.\n"
-        "`/avatar` - Profil fotoğrafı.\n"
-        "`/bot-info` - Bot bilgisi.\n"
-        "`/ping` - Gecikme.\n"
-        "`/snipe` - Son silinen mesaj.\n"
-        "`/afk` - AFK moduna geç.\n"
-        "`/partner-stats` - Partner istatistikleri."
-    ),
-    "⚙️ Kurulum": (
-        "`/setup-welcome` - Hoş geldin/ayrılış kanalı.\n"
-        "`/setup-autorole` - Yeni üyeye otomatik rol.\n"
-        "`/setup-tickets` - Butonlu ticket paneli.\n"
-        "`/rol-panel` - Butonlarla rol alma paneli.\n"
-        "`/partner-reset` - Partner sayaçlarını sıfırlar.\n"
-        "`/backup-now` - Verileri hemen yedekler."
-    ),
-    "🚨 Koruma": (
-        "`/koruma` - Anti-Nuke / Anti-Bot / Anti-Raid aç-kapat (sunucu sahibi).\n"
-        "`/antiraid-ayar` - Çok yeni hesapların girişini engeller.\n"
-        "`/raid-modu` - Raid modunu elle açar/kapatır.\n"
-        "`/guvenli-ekle` / `/guvenli-sil` - Korumadan muaf kullanıcılar (sunucu sahibi).\n"
-        "`/guvenlik-durum` - Tüm koruma durumunu gösterir.\n"
-        "Saldırıda silinen kanal ve roller otomatik geri oluşturulur."
-    ),
-    "🤖 Automod": (
-        "`/automod` - Spam / davet / küfür / toplu etiket korumasını aç-kapat.\n"
-        "`/badword-add` - Yasaklı kelime ekler.\n"
-        "`/badword-remove` - Yasaklı kelime siler.\n"
-        "`/badword-list` - Listeyi gösterir."
-    ),
-    "⭐ Seviye Sistemi": (
-        "Mesaj yazdıkça XP kazanılır.\n"
-        "`/rank` - Seviye kartı.\n"
-        "`/leaderboard` - İlk 10 sıralama.\n"
-        "`/level-role` - Seviyeye rol ödülü ayarlar."
-    ),
-    "🎁 Etkinlik": (
-        "`/cekilis` - Çekiliş başlatır.\n"
-        "`/oylama` - Reaksiyonlu oylama başlatır."
-    ),
-    "🎲 Eğlence ve Araçlar": (
-        "`/zar` - Zar atar.\n"
-        "`/yazitura` - Yazı tura.\n"
-        "`/8ball` - Soruna cevap verir.\n"
-        "`/say` - Botla mesaj yollar."
-    ),
+HELP = {
+    "en": {
+        "intro": "Every feature has its own command. Pick a language from the menu below.",
+        "cats": [
+            ("🛡️ Moderation",
+             "`/ban` Ban a member\n`/tempban` Ban for a set time\n`/unban` Unban by ID\n`/softban` Ban + unban to wipe messages\n"
+             "`/kick` Kick a member\n`/mute` Timeout (long)\n`/tempmute` Timeout for minutes\n`/unmute` Remove timeout\n"
+             "`/nick` Change a nickname\n`/banlist` Show banned users\n`/vckick` Disconnect from voice\n`/vcmute` Server-mute in voice\n"
+             "`/vcunmute` Remove voice mute\n`/role-add` Give a role\n`/role-remove` Take a role"),
+            ("🔒 Channels & Chat",
+             "`/lock` `/unlock` Lock/unlock this channel\n`/hide` `/unhide` Hide/show this channel\n"
+             "`/lockdown` Lock every channel\n`/unlockdown` Undo lockdown\n`/slowmode` Set slowmode\n"
+             "`/clear` Delete messages\n`/clear-user` Delete one member's messages"),
+            ("⚠️ Warnings",
+             "`/warn` Warn a member\n`/warnings` Show warnings\n`/unwarn` Remove one warning\n`/clear-warnings` Remove all warnings\n"
+             f"Auto timeout after {AUTO_TIMEOUT_WARNS} warnings ({AUTO_TIMEOUT_MINUTES} min)."),
+            ("📢 Community",
+             "`/announce` Post an embed announcement\n`/say` Send a plain message\n`/giveaway` Start a giveaway\n"
+             "`/poll` Start a poll\n`/afk` Set AFK status\n`/snipe` Last deleted message"),
+            ("👋 Setup",
+             "`/welcome-setup` `/welcome-test` `/welcome-disable`\n`/goodbye-setup` `/goodbye-test` `/goodbye-disable`\n"
+             "`/autorole` Role for new members\n`/ticket-setup` Ticket panel\n`/role-panel` Button role panel\n"
+             "`/log-channel` Set the log channel\n`/partner-stats` `/partner-reset`\n`/backup-now` Back up data"),
+            ("🚨 Protection",
+             "`/antinuke` `/antibot` `/antiraid` Toggle (owner)\n`/raid-mode` Manual raid mode\n"
+             "`/min-account-age` New account filter\n`/trust-add` `/trust-remove` Trusted users\n`/security-status` Overview"),
+            ("🤖 Automod",
+             "`/automod-spam` `/automod-invites`\n`/automod-badwords` `/automod-mentions`\n"
+             "`/badword-add` `/badword-remove` `/badword-list`"),
+            ("ℹ️ Info & Fun",
+             "`/user-info` `/role-info` `/server-info`\n`/avatar` `/bot-info` `/ping`\n`/dice` `/coinflip` `/8ball`"),
+        ],
+    },
+    "tr": {
+        "intro": "Her özelliğin kendi komutu vardır. Aşağıdaki menüden dil seç.",
+        "cats": [
+            ("🛡️ Moderasyon",
+             "`/ban` Üyeyi yasaklar\n`/tempban` Süreli yasak\n`/unban` ID ile yasağı kaldırır\n`/softban` Ban + unban (mesajları siler)\n"
+             "`/kick` Üyeyi atar\n`/mute` Uzun süreli timeout\n`/tempmute` Dakikalık timeout\n`/unmute` Timeout kaldırır\n"
+             "`/nick` Takma ad değiştirir\n`/banlist` Yasaklıları gösterir\n`/vckick` Ses kanalından atar\n`/vcmute` Seste susturur\n"
+             "`/vcunmute` Ses susturmasını kaldırır\n`/role-add` Rol verir\n`/role-remove` Rol alır"),
+            ("🔒 Kanal ve Sohbet",
+             "`/lock` `/unlock` Kanalı kilitler/açar\n`/hide` `/unhide` Kanalı gizler/gösterir\n"
+             "`/lockdown` Tüm kanalları kilitler\n`/unlockdown` Kilitleri kaldırır\n`/slowmode` Yavaş mod\n"
+             "`/clear` Mesaj siler\n`/clear-user` Bir üyenin mesajlarını siler"),
+            ("⚠️ Uyarılar",
+             "`/warn` Uyarı verir\n`/warnings` Uyarıları gösterir\n`/unwarn` Tek uyarıyı siler\n`/clear-warnings` Tüm uyarıları siler\n"
+             f"{AUTO_TIMEOUT_WARNS} uyarıda otomatik {AUTO_TIMEOUT_MINUTES} dk timeout."),
+            ("📢 Topluluk",
+             "`/announce` Embed duyuru paylaşır\n`/say` Düz mesaj yollar\n`/giveaway` Çekiliş başlatır\n"
+             "`/poll` Oylama başlatır\n`/afk` AFK moduna geçer\n`/snipe` Son silinen mesaj"),
+            ("👋 Kurulum",
+             "`/welcome-setup` `/welcome-test` `/welcome-disable`\n`/goodbye-setup` `/goodbye-test` `/goodbye-disable`\n"
+             "`/autorole` Yeni üyeye rol\n`/ticket-setup` Ticket paneli\n`/role-panel` Butonlu rol paneli\n"
+             "`/log-channel` Log kanalını ayarlar\n`/partner-stats` `/partner-reset`\n`/backup-now` Verileri yedekler"),
+            ("🚨 Koruma",
+             "`/antinuke` `/antibot` `/antiraid` Aç/kapat (sahip)\n`/raid-mode` Elle raid modu\n"
+             "`/min-account-age` Yeni hesap filtresi\n`/trust-add` `/trust-remove` Güvenli kullanıcılar\n`/security-status` Genel durum"),
+            ("🤖 Automod",
+             "`/automod-spam` `/automod-invites`\n`/automod-badwords` `/automod-mentions`\n"
+             "`/badword-add` `/badword-remove` `/badword-list`"),
+            ("ℹ️ Bilgi ve Eğlence",
+             "`/user-info` `/role-info` `/server-info`\n`/avatar` `/bot-info` `/ping`\n`/dice` `/coinflip` `/8ball`"),
+        ],
+    },
 }
 
-def build_help_embed(page, user):
-    embed = discord.Embed(
-        title="✨ Eternal Bot - Komut Menüsü",
-        description=f"**{page}**\n\n{HELP_PAGES[page]}",
-        color=discord.Color.blurple(), timestamp=now()
-    )
+def build_help_embed(lang, user):
+    data = HELP[lang]
+    flag = "🇬🇧" if lang == "en" else "🇹🇷"
+    title = "✨ Eternal • Command Guide" if lang == "en" else "✨ Eternal • Komut Rehberi"
+    embed = make_embed(title, f"{flag} {data['intro']}", C.MAIN)
+    for name, text in data["cats"]:
+        embed.add_field(name=name, value=text, inline=False)
     embed.set_thumbnail(url=bot.user.display_avatar.url)
-    embed.set_footer(text=f"İsteyen: {user.name}", icon_url=user.display_avatar.url)
+    embed.set_footer(text=f"{BRAND} • {user.name}", icon_url=user.display_avatar.url)
     return embed
 
 class HelpSelect(discord.ui.Select):
-    def __init__(self, user):
+    def __init__(self, user, lang="en"):
         self.user = user
-        options = [discord.SelectOption(label=name, value=name) for name in HELP_PAGES]
-        super().__init__(placeholder="Kategori seç...", options=options)
+        options = [
+            discord.SelectOption(label="English", value="en", emoji="🇬🇧",
+                                 description="Command list in English", default=(lang == "en")),
+            discord.SelectOption(label="Türkçe", value="tr", emoji="🇹🇷",
+                                 description="Komutların Türkçe açıklaması", default=(lang == "tr")),
+        ]
+        super().__init__(placeholder="Language / Dil", options=options)
 
     async def callback(self, interaction: discord.Interaction):
-        await interaction.response.edit_message(embed=build_help_embed(self.values[0], self.user), view=self.view)
+        lang = self.values[0]
+        view = HelpView(self.user, lang)
+        await interaction.response.edit_message(embed=build_help_embed(lang, self.user), view=view)
 
 class HelpView(discord.ui.View):
-    def __init__(self, user):
+    def __init__(self, user, lang="en"):
         super().__init__(timeout=180)
-        self.add_item(HelpSelect(user))
+        self.add_item(HelpSelect(user, lang))
 
-@bot.tree.command(name="help", description="Botun modern kategorize edilmiş komut listesini gösterir.")
+@bot.tree.command(name="help", description="Show all commands (English / Türkçe).")
 async def help_command(interaction: discord.Interaction):
-    page = "🏠 Ana Sayfa"
-    await interaction.response.send_message(embed=build_help_embed(page, interaction.user), view=HelpView(interaction.user), ephemeral=True)
+    await interaction.response.send_message(embed=build_help_embed("en", interaction.user),
+                                            view=HelpView(interaction.user, "en"), ephemeral=True)
 
 # =====================================================
-# ÜYE İŞLEMLERİ (MODERASYON)
+# MODERATION HELPERS
 # =====================================================
-
 DANGEROUS_PERMS = ("administrator", "manage_guild", "manage_roles", "manage_channels",
                    "ban_members", "kick_members", "moderate_members", "manage_messages",
                    "manage_webhooks", "mention_everyone")
@@ -1258,116 +1327,191 @@ def is_dangerous_role(role):
     return any(getattr(perms, p, False) for p in DANGEROUS_PERMS)
 
 def check_target(interaction, target):
-    """Moderasyon hedefi uygun değilse hata mesajı döndürür, uygunsa None."""
+    """Returns an error text if the target isn't valid, else None."""
     guild = interaction.guild
     if target.id == interaction.user.id:
-        return "Kendine işlem yapamazsın."
+        return "You can't do that to yourself."
     if target.id == bot.user.id:
-        return "Bota işlem yapamazsın."
+        return "You can't do that to me."
     if target.id == guild.owner_id:
-        return "Sunucu sahibine işlem yapılamaz."
+        return "You can't do that to the server owner."
     if interaction.user.id != guild.owner_id and target.top_role >= interaction.user.top_role:
-        return "Rolü senden yüksek veya eşit olan birine işlem yapamazsın."
+        return "That member's top role is equal to or higher than yours."
     if target.top_role >= guild.me.top_role:
-        return "Bu üyenin rolü benim rolümden yüksek veya eşit, işlem yapamam."
+        return "That member's top role is equal to or higher than mine."
     return None
 
 def check_role(interaction, role):
-    """Rol atama/panel gibi işlemlerde rolün uygunluğunu denetler."""
     guild = interaction.guild
     if role.is_default() or role.managed:
-        return "Bu rol kullanılamaz (everyone veya bot/entegrasyon rolü)."
+        return "This role can't be used (@everyone or a bot/integration role)."
     if interaction.user.id != guild.owner_id and role >= interaction.user.top_role:
-        return "Kendi rolünden yüksek veya eşit bir rolü ayarlayamazsın."
+        return "You can't manage a role equal to or higher than your top role."
     if role >= guild.me.top_role:
-        return "Bu rol benim rolümden yüksek veya eşit, yönetemem."
+        return "That role is equal to or higher than my top role."
     if not interaction.user.guild_permissions.administrator and is_dangerous_role(role):
-        return "Yetkili (moderasyon/yönetici) roller sadece yöneticiler tarafından ayarlanabilir."
+        return "Staff roles can only be managed by administrators."
     return None
 
-@bot.tree.command(name="ban", description="Kullanıcıyı sunucudan kalıcı yasaklar.")
+NO_REASON = "No reason provided"
+
+# =====================================================
+# MODERATION COMMANDS
+# =====================================================
+@bot.tree.command(name="ban", description="Permanently ban a member.")
 @app_commands.guild_only()
+@app_commands.describe(member="Member to ban", reason="Reason", delete_days="Days of messages to delete (0-7)")
 @app_commands.checks.has_permissions(ban_members=True)
-async def ban(interaction: discord.Interaction, member: discord.Member, reason: app_commands.Range[str, 1, 300] = "Sebep belirtilmedi"):
+async def ban(interaction: discord.Interaction, member: discord.Member,
+              reason: app_commands.Range[str, 1, 300] = NO_REASON, delete_days: app_commands.Range[int, 0, 7] = 0):
     deny = check_target(interaction, member)
     if deny:
-        return await interaction.response.send_message(deny, ephemeral=True)
-    await member.ban(reason=f"{reason} | Yetkili: {interaction.user}"[:500])
-    await interaction.response.send_message(f"Başarıyla yasaklandı: {member.mention}", ephemeral=True)
+        return await reply(interaction, deny, "err")
+    await dm_user(member, interaction.guild, "banned", reason)
+    await member.ban(reason=f"{reason} | By {interaction.user}"[:500], delete_message_seconds=delete_days * 86400)
+    await reply(interaction, f"{member.mention} was banned.")
 
-@bot.tree.command(name="tempban", description="Kullanıcıyı belirli süreliğine yasaklar (saat cinsinden).")
+@bot.tree.command(name="tempban", description="Ban a member for a set number of hours.")
 @app_commands.guild_only()
 @app_commands.checks.has_permissions(ban_members=True)
 async def tempban(interaction: discord.Interaction, member: discord.Member, hours: app_commands.Range[int, 1, 8760],
-                  reason: app_commands.Range[str, 1, 300] = "Sebep belirtilmedi"):
+                  reason: app_commands.Range[str, 1, 300] = NO_REASON):
     deny = check_target(interaction, member)
     if deny:
-        return await interaction.response.send_message(deny, ephemeral=True)
-    await member.ban(reason=f"Tempban {hours}s: {reason} | Yetkili: {interaction.user}"[:500])
+        return await reply(interaction, deny, "err")
+    await dm_user(member, interaction.guild, f"banned for {hours}h", reason)
+    await member.ban(reason=f"Tempban {hours}h: {reason} | By {interaction.user}"[:500])
     db["tempbans"].append({"guild": interaction.guild.id, "user_id": member.id, "end": time.time() + hours * 3600})
     mark()
-    await interaction.response.send_message(f"{member.mention} {hours} saat süreyle yasaklandı.", ephemeral=True)
+    await reply(interaction, f"{member.mention} was banned for **{hours} hours**.")
 
-@bot.tree.command(name="kick", description="Kullanıcıyı sunucudan atar.")
-@app_commands.guild_only()
-@app_commands.checks.has_permissions(kick_members=True)
-async def kick(interaction: discord.Interaction, member: discord.Member, reason: app_commands.Range[str, 1, 300] = "Sebep belirtilmedi"):
-    deny = check_target(interaction, member)
-    if deny:
-        return await interaction.response.send_message(deny, ephemeral=True)
-    await member.kick(reason=f"{reason} | Yetkili: {interaction.user}"[:500])
-    await interaction.response.send_message(f"Başarıyla atıldı: {member.mention}", ephemeral=True)
-    e = log_embed("👢 Üye Atıldı (Kick)", discord.Color.dark_orange())
-    e.add_field(name="Üye", value=f"{member} ({member.id})", inline=False)
-    e.add_field(name="Yetkili", value=interaction.user.mention, inline=True)
-    e.add_field(name="Sebep", value=reason, inline=True)
-    await send_log(interaction.guild, e)
-
-@bot.tree.command(name="unban", description="Kullanıcının yasaklamasını kaldırır.")
+@bot.tree.command(name="unban", description="Unban a user by ID.")
 @app_commands.guild_only()
 @app_commands.checks.has_permissions(ban_members=True)
 async def unban(interaction: discord.Interaction, user_id: str):
     if not user_id.strip().isdigit():
-        return await interaction.response.send_message("Geçerli bir kullanıcı ID'si gir.", ephemeral=True)
+        return await reply(interaction, "Enter a valid user ID.", "err")
     try:
         user = await bot.fetch_user(int(user_id))
         await interaction.guild.unban(user)
     except discord.NotFound:
-        return await interaction.response.send_message("Bu kullanıcı bulunamadı veya yasaklı değil.", ephemeral=True)
-    await interaction.response.send_message(f"Yasak kaldırıldı: {user}", ephemeral=True)
+        return await reply(interaction, "That user wasn't found or isn't banned.", "err")
+    await reply(interaction, f"**{user}** was unbanned.")
 
-@bot.tree.command(name="mute", description="Kullanıcıyı süresiz susturur (Timeout).")
+@bot.tree.command(name="softban", description="Ban and instantly unban a member to delete their recent messages.")
 @app_commands.guild_only()
-@app_commands.checks.has_permissions(moderate_members=True)
-async def mute(interaction: discord.Interaction, member: discord.Member, reason: app_commands.Range[str, 1, 300] = "Sebep yok"):
+@app_commands.checks.has_permissions(ban_members=True)
+async def softban(interaction: discord.Interaction, member: discord.Member,
+                  reason: app_commands.Range[str, 1, 300] = NO_REASON):
     deny = check_target(interaction, member)
     if deny:
-        return await interaction.response.send_message(deny, ephemeral=True)
-    await member.timeout(datetime.timedelta(days=27), reason=reason)
-    await interaction.response.send_message(f"{member.mention} susturuldu.", ephemeral=True)
+        return await reply(interaction, deny, "err")
+    await dm_user(member, interaction.guild, "softbanned", reason)
+    await interaction.guild.ban(member, reason=f"Softban: {reason} | By {interaction.user}"[:500], delete_message_seconds=86400)
+    await interaction.guild.unban(member, reason="Softban")
+    await reply(interaction, f"{member.mention} was softbanned (messages from the last day deleted).")
+    await mod_log(interaction.guild, "🧹 Member Softbanned", C.ORANGE, member, interaction.user, reason)
 
-@bot.tree.command(name="tempmute", description="Kullanıcıyı belirli süreliğine susturur (dakika cinsinden).")
+@bot.tree.command(name="kick", description="Kick a member.")
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(kick_members=True)
+async def kick(interaction: discord.Interaction, member: discord.Member,
+               reason: app_commands.Range[str, 1, 300] = NO_REASON):
+    deny = check_target(interaction, member)
+    if deny:
+        return await reply(interaction, deny, "err")
+    await dm_user(member, interaction.guild, "kicked", reason)
+    await member.kick(reason=f"{reason} | By {interaction.user}"[:500])
+    await reply(interaction, f"{member.mention} was kicked.")
+    await mod_log(interaction.guild, "👢 Member Kicked", C.ORANGE, member, interaction.user, reason)
+
+@bot.tree.command(name="mute", description="Timeout a member for the maximum time (27 days).")
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(moderate_members=True)
+async def mute(interaction: discord.Interaction, member: discord.Member,
+               reason: app_commands.Range[str, 1, 300] = NO_REASON):
+    deny = check_target(interaction, member)
+    if deny:
+        return await reply(interaction, deny, "err")
+    await member.timeout(datetime.timedelta(days=27), reason=reason)
+    await reply(interaction, f"{member.mention} was muted.")
+
+@bot.tree.command(name="tempmute", description="Timeout a member for a number of minutes.")
 @app_commands.guild_only()
 @app_commands.checks.has_permissions(moderate_members=True)
 async def tempmute(interaction: discord.Interaction, member: discord.Member, minutes: app_commands.Range[int, 1, 38880],
-                   reason: app_commands.Range[str, 1, 300] = "Sebep yok"):
+                   reason: app_commands.Range[str, 1, 300] = NO_REASON):
     deny = check_target(interaction, member)
     if deny:
-        return await interaction.response.send_message(deny, ephemeral=True)
+        return await reply(interaction, deny, "err")
+    await dm_user(member, interaction.guild, f"timed out for {minutes} min", reason)
     await member.timeout(datetime.timedelta(minutes=minutes), reason=reason)
-    await interaction.response.send_message(f"{member.mention} {minutes} dakika süreyle susturuldu.", ephemeral=True)
+    await reply(interaction, f"{member.mention} was muted for **{minutes} minutes**.")
 
-@bot.tree.command(name="unmute", description="Kullanıcının susturmasını kaldırır.")
+@bot.tree.command(name="unmute", description="Remove a member's timeout.")
 @app_commands.guild_only()
 @app_commands.checks.has_permissions(moderate_members=True)
 async def unmute(interaction: discord.Interaction, member: discord.Member):
     deny = check_target(interaction, member)
     if deny:
-        return await interaction.response.send_message(deny, ephemeral=True)
+        return await reply(interaction, deny, "err")
     await member.timeout(None)
-    await interaction.response.send_message(f"{member.mention} adlı kullanıcının susturması kaldırıldı.", ephemeral=True)
+    await reply(interaction, f"{member.mention} was unmuted.")
 
-@bot.tree.command(name="role-add", description="Kullanıcıya rol verir.")
+@bot.tree.command(name="nick", description="Change or reset a member's nickname.")
+@app_commands.guild_only()
+@app_commands.describe(nickname="New nickname (leave empty to reset)")
+@app_commands.checks.has_permissions(manage_nicknames=True)
+async def nick(interaction: discord.Interaction, member: discord.Member, nickname: app_commands.Range[str, 1, 32] = None):
+    if member.id != interaction.user.id:
+        deny = check_target(interaction, member)
+        if deny:
+            return await reply(interaction, deny, "err")
+    await member.edit(nick=nickname, reason=f"By {interaction.user}")
+    await reply(interaction, f"{member.mention}'s nickname was {'set to **' + nickname + '**' if nickname else 'reset'}.")
+
+@bot.tree.command(name="banlist", description="Show the latest banned users.")
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(ban_members=True)
+async def banlist(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    entries = [b async for b in interaction.guild.bans(limit=25)]
+    if not entries:
+        return await reply(interaction, "Nobody is banned.", "info")
+    lines = [f"`{b.user.id}` **{b.user}** — {(b.reason or NO_REASON)[:60]}" for b in entries]
+    embed = make_embed(f"🔨 Banned Users ({len(entries)} shown)", "\n".join(lines)[:4000], C.ERR)
+    await interaction.followup.send(embed=embed, ephemeral=True)
+
+@bot.tree.command(name="vckick", description="Disconnect a member from their voice channel.")
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(move_members=True)
+async def vckick(interaction: discord.Interaction, member: discord.Member):
+    deny = check_target(interaction, member)
+    if deny:
+        return await reply(interaction, deny, "err")
+    if not member.voice:
+        return await reply(interaction, "That member isn't in a voice channel.", "err")
+    await member.move_to(None, reason=f"By {interaction.user}")
+    await reply(interaction, f"{member.mention} was disconnected from voice.")
+
+@bot.tree.command(name="vcmute", description="Server-mute a member in voice.")
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(mute_members=True)
+async def vcmute(interaction: discord.Interaction, member: discord.Member):
+    deny = check_target(interaction, member)
+    if deny:
+        return await reply(interaction, deny, "err")
+    await member.edit(mute=True, reason=f"By {interaction.user}")
+    await reply(interaction, f"{member.mention} was muted in voice.")
+
+@bot.tree.command(name="vcunmute", description="Remove a member's voice server-mute.")
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(mute_members=True)
+async def vcunmute(interaction: discord.Interaction, member: discord.Member):
+    await member.edit(mute=False, reason=f"By {interaction.user}")
+    await reply(interaction, f"{member.mention} was unmuted in voice.")
+
+@bot.tree.command(name="role-add", description="Give a role to a member.")
 @app_commands.guild_only()
 @app_commands.checks.has_permissions(manage_roles=True)
 async def role_add(interaction: discord.Interaction, member: discord.Member, role: discord.Role):
@@ -1375,14 +1519,11 @@ async def role_add(interaction: discord.Interaction, member: discord.Member, rol
     if not deny and member.id != interaction.user.id:
         deny = check_target(interaction, member)
     if deny:
-        return await interaction.response.send_message(deny, ephemeral=True)
-    try:
-        await member.add_roles(role, reason=f"Yetkili: {interaction.user}")
-        await interaction.response.send_message(f"{role.mention} rolü {member.mention} kullanıcısına verildi.", ephemeral=True)
-    except discord.Forbidden:
-        await interaction.response.send_message("Bu rolü verme yetkim yok (rolüm bu rolün altında).", ephemeral=True)
+        return await reply(interaction, deny, "err")
+    await member.add_roles(role, reason=f"By {interaction.user}")
+    await reply(interaction, f"{role.mention} was given to {member.mention}.")
 
-@bot.tree.command(name="role-remove", description="Kullanıcıdan rol alır.")
+@bot.tree.command(name="role-remove", description="Take a role from a member.")
 @app_commands.guild_only()
 @app_commands.checks.has_permissions(manage_roles=True)
 async def role_remove(interaction: discord.Interaction, member: discord.Member, role: discord.Role):
@@ -1390,452 +1531,573 @@ async def role_remove(interaction: discord.Interaction, member: discord.Member, 
     if not deny and member.id != interaction.user.id:
         deny = check_target(interaction, member)
     if deny:
-        return await interaction.response.send_message(deny, ephemeral=True)
-    try:
-        await member.remove_roles(role, reason=f"Yetkili: {interaction.user}")
-        await interaction.response.send_message(f"{role.mention} rolü {member.mention} kullanıcısından alındı.", ephemeral=True)
-    except discord.Forbidden:
-        await interaction.response.send_message("Bu rolü alma yetkim yok (rolüm bu rolün altında).", ephemeral=True)
+        return await reply(interaction, deny, "err")
+    await member.remove_roles(role, reason=f"By {interaction.user}")
+    await reply(interaction, f"{role.mention} was taken from {member.mention}.")
 
-@bot.tree.command(name="lock", description="Bulunduğun kanalı @everyone için kilitler.")
+# =====================================================
+# CHANNEL & CHAT COMMANDS
+# =====================================================
+@bot.tree.command(name="lock", description="Lock this channel for @everyone.")
 @app_commands.guild_only()
 @app_commands.checks.has_permissions(manage_channels=True)
 async def lock(interaction: discord.Interaction):
     await interaction.channel.set_permissions(interaction.guild.default_role, send_messages=False)
-    await interaction.response.send_message("🔒 Kanal kilitlendi.")
+    await reply(interaction, "🔒 This channel is now locked.", "warn", ephemeral=False)
 
-@bot.tree.command(name="unlock", description="Kanalın kilidini açar.")
+@bot.tree.command(name="unlock", description="Unlock this channel.")
 @app_commands.guild_only()
 @app_commands.checks.has_permissions(manage_channels=True)
 async def unlock(interaction: discord.Interaction):
     await interaction.channel.set_permissions(interaction.guild.default_role, send_messages=None)
-    await interaction.response.send_message("🔓 Kanalın kilidi açıldı.")
+    await reply(interaction, "🔓 This channel is now unlocked.", "ok", ephemeral=False)
 
-# =====================================================
-# UYARI VE İHLAL YÖNETİMİ
-# =====================================================
+@bot.tree.command(name="hide", description="Hide this channel from @everyone.")
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(manage_channels=True)
+async def hide(interaction: discord.Interaction):
+    await interaction.channel.set_permissions(interaction.guild.default_role, view_channel=False)
+    await reply(interaction, "🙈 This channel is now hidden.", "warn")
 
-@bot.tree.command(name="warn", description="Kullanıcıya uyarı verir.")
-@app_commands.checks.has_permissions(manage_messages=True)
-async def warn(interaction: discord.Interaction, member: discord.Member, reason: app_commands.Range[str, 1, 300]):
-    deny = check_target(interaction, member)
-    if deny:
-        return await interaction.response.send_message(deny, ephemeral=True)
-    gid, uid = str(interaction.guild.id), str(member.id)
-    warns = db["warns"].setdefault(gid, {}).setdefault(uid, [])
-    warns.append(reason)
-    mark()
-    msg = f"{member.mention} uyarıldı. Sebep: {reason} (Toplam: {len(warns)})"
-    if len(warns) >= AUTO_TIMEOUT_WARNS:
+@bot.tree.command(name="unhide", description="Make this channel visible to @everyone again.")
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(manage_channels=True)
+async def unhide(interaction: discord.Interaction):
+    await interaction.channel.set_permissions(interaction.guild.default_role, view_channel=None)
+    await reply(interaction, "👀 This channel is visible again.")
+
+@bot.tree.command(name="lockdown", description="Lock every text channel for @everyone.")
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(administrator=True)
+async def lockdown(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    guild = interaction.guild
+    cfg = gcfg(guild.id)
+    locked = cfg.setdefault("locked", [])
+    count = 0
+    for ch in guild.text_channels:
+        if ch.overwrites_for(guild.default_role).send_messages is False:
+            continue
         try:
-            await member.timeout(datetime.timedelta(minutes=AUTO_TIMEOUT_MINUTES), reason=f"{len(warns)} uyarı")
-            msg += f"\n⚠️ {len(warns)} uyarıya ulaştığı için {AUTO_TIMEOUT_MINUTES} dk susturuldu."
+            await ch.set_permissions(guild.default_role, send_messages=False, reason=f"Lockdown by {interaction.user}")
+            if ch.id not in locked:
+                locked.append(ch.id)
+            count += 1
         except Exception:
             pass
-    await interaction.response.send_message(msg, ephemeral=True)
-    e = log_embed("⚠️ Uyarı Verildi", discord.Color.yellow())
-    e.add_field(name="Üye", value=member.mention, inline=True)
-    e.add_field(name="Yetkili", value=interaction.user.mention, inline=True)
-    e.add_field(name="Sebep", value=reason, inline=False)
-    e.add_field(name="Toplam Uyarı", value=str(len(warns)), inline=True)
-    await send_log(interaction.guild, e)
-    try:
-        await member.send(f"**{interaction.guild.name}** sunucusunda uyarıldın.\nSebep: {reason}")
-    except Exception:
-        pass
+    mark()
+    await reply(interaction, f"🚨 Lockdown active: **{count}** channels locked. Use `/unlockdown` to undo.", "warn")
+    await mod_log(guild, "🚨 Server Lockdown", C.ERR, interaction.user, interaction.user, extra=("Channels", str(count)))
 
-@bot.tree.command(name="infractions", description="Kullanıcının uyarı geçmişini gösterir.")
-@app_commands.checks.has_permissions(manage_messages=True)
-async def infractions(interaction: discord.Interaction, member: discord.Member):
-    user_warns = db["warns"].get(str(interaction.guild.id), {}).get(str(member.id), [])
-    if not user_warns:
-        await interaction.response.send_message(f"{member.mention} için hiç uyarı kaydı bulunmuyor.", ephemeral=True)
-    else:
-        text = "\n".join(f"{i+1}. {w}" for i, w in enumerate(user_warns))
-        embed = discord.Embed(title=f"{member.name} - Uyarı Geçmişi", description=text, color=discord.Color.yellow())
-        await interaction.response.send_message(embed=embed, ephemeral=True)
-
-@bot.tree.command(name="unwarn", description="Kullanıcının belirli bir uyarısını siler (numara ile).")
+@bot.tree.command(name="unlockdown", description="Unlock the channels locked by /lockdown.")
 @app_commands.guild_only()
-@app_commands.checks.has_permissions(manage_messages=True)
-async def unwarn(interaction: discord.Interaction, member: discord.Member, number: int):
-    warns = db["warns"].get(str(interaction.guild.id), {}).get(str(member.id), [])
-    if number < 1 or number > len(warns):
-        return await interaction.response.send_message("Geçersiz uyarı numarası. /infractions ile bakabilirsin.", ephemeral=True)
-    removed = warns.pop(number - 1)
-    mark()
-    await interaction.response.send_message(f"{member.mention} kullanıcısının **{removed}** uyarısı silindi.", ephemeral=True)
-
-@bot.tree.command(name="clear-all-infractions", description="Kullanıcının tüm ihlal kayıtlarını temizler.")
 @app_commands.checks.has_permissions(administrator=True)
-async def clear_all_infractions(interaction: discord.Interaction, member: discord.Member):
-    db["warns"].get(str(interaction.guild.id), {}).pop(str(member.id), None)
+async def unlockdown(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    guild = interaction.guild
+    cfg = gcfg(guild.id)
+    count = 0
+    for cid in cfg.get("locked", []):
+        ch = guild.get_channel(cid)
+        if ch:
+            try:
+                await ch.set_permissions(guild.default_role, send_messages=None, reason=f"Unlockdown by {interaction.user}")
+                count += 1
+            except Exception:
+                pass
+    cfg["locked"] = []
     mark()
-    await interaction.response.send_message(f"{member.mention} adlı kullanıcının tüm uyarıları temizlendi.", ephemeral=True)
+    await reply(interaction, f"✅ Lockdown lifted: **{count}** channels unlocked.")
+    await mod_log(guild, "✅ Lockdown Lifted", C.OK, interaction.user, interaction.user, extra=("Channels", str(count)))
 
-# =====================================================
-# SOHBET VE BİLGİ KOMUTLARI
-# =====================================================
+@bot.tree.command(name="slowmode", description="Set slowmode for this channel (seconds, 0 = off).")
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(manage_channels=True)
+async def slowmode(interaction: discord.Interaction, seconds: app_commands.Range[int, 0, 21600]):
+    await interaction.channel.edit(slowmode_delay=seconds)
+    await reply(interaction, f"Slowmode set to **{seconds}s**." if seconds else "Slowmode disabled.")
 
-@bot.tree.command(name="clear", description="Kanaldaki mesajları toplu olarak siler.")
+@bot.tree.command(name="clear", description="Delete messages in bulk.")
+@app_commands.guild_only()
 @app_commands.checks.has_permissions(manage_messages=True)
 async def clear(interaction: discord.Interaction, amount: app_commands.Range[int, 1, 100]):
     await interaction.response.defer(ephemeral=True)
     deleted = await interaction.channel.purge(limit=amount)
-    await interaction.followup.send(f"{len(deleted)} adet mesaj silindi.", ephemeral=True)
+    await reply(interaction, f"Deleted **{len(deleted)}** messages.")
 
-@bot.tree.command(name="slowmode", description="Kanal için yavaş mod süresini saniye cinsinden ayarlar.")
-@app_commands.checks.has_permissions(manage_channels=True)
-async def slowmode(interaction: discord.Interaction, seconds: app_commands.Range[int, 0, 21600]):
-    await interaction.channel.edit(slowmode_delay=seconds)
-    await interaction.response.send_message(f"Yavaş mod {seconds} olarak ayarlandı.", ephemeral=True)
+@bot.tree.command(name="clear-user", description="Delete a member's recent messages in this channel.")
+@app_commands.guild_only()
+@app_commands.describe(member="Member whose messages to delete", scan="How many recent messages to scan (max 100)")
+@app_commands.checks.has_permissions(manage_messages=True)
+async def clear_user(interaction: discord.Interaction, member: discord.Member, scan: app_commands.Range[int, 1, 100] = 100):
+    await interaction.response.defer(ephemeral=True)
+    deleted = await interaction.channel.purge(limit=scan, check=lambda m: m.author.id == member.id)
+    await reply(interaction, f"Deleted **{len(deleted)}** messages from {member.mention}.")
 
-@bot.tree.command(name="user-info", description="Kullanıcı hakkında bilgi gösterir.")
-async def user_info(interaction: discord.Interaction, member: discord.Member = None):
-    m = member or interaction.user
-    embed = discord.Embed(title=f"Kullanıcı Bilgisi: {m.name}", color=discord.Color.blue())
-    embed.add_field(name="ID", value=m.id, inline=True)
-    embed.add_field(name="Kayıt Tarihi", value=m.created_at.strftime("%d-%m-%Y"), inline=True)
-    if m.joined_at:
-        embed.add_field(name="Sunucuya Katılım", value=m.joined_at.strftime("%d-%m-%Y"), inline=True)
-    roles = [r.mention for r in m.roles if r != interaction.guild.default_role]
-    if roles:
-        embed.add_field(name="Roller", value=" ".join(roles[-10:]), inline=False)
-    embed.set_thumbnail(url=m.display_avatar.url)
-    await interaction.response.send_message(embed=embed)
-
-@bot.tree.command(name="server-info", description="Sunucu hakkında bilgi gösterir.")
-async def server_info(interaction: discord.Interaction):
-    guild = interaction.guild
-    embed = discord.Embed(title=f"Sunucu Bilgisi: {guild.name}", color=discord.Color.purple())
-    embed.add_field(name="Üye Sayısı", value=guild.member_count, inline=True)
-    embed.add_field(name="Kuruluş Tarihi", value=guild.created_at.strftime("%d-%m-%Y"), inline=True)
-    embed.add_field(name="Kanal Sayısı", value=len(guild.channels), inline=True)
-    embed.add_field(name="Rol Sayısı", value=len(guild.roles), inline=True)
-    embed.add_field(name="Sahip", value=guild.owner.mention if guild.owner else "?", inline=True)
-    if guild.icon:
-        embed.set_thumbnail(url=guild.icon.url)
-    await interaction.response.send_message(embed=embed)
-
-@bot.tree.command(name="role-info", description="Rol hakkında bilgi gösterir.")
-async def role_info(interaction: discord.Interaction, role: discord.Role):
-    embed = discord.Embed(title=f"Rol Bilgisi: {role.name}", color=role.color)
-    embed.add_field(name="Rol ID", value=role.id, inline=True)
-    embed.add_field(name="Üye Sayısı", value=len(role.members), inline=True)
-    await interaction.response.send_message(embed=embed)
-
-@bot.tree.command(name="avatar", description="Kullanıcının profil fotoğrafını gösterir.")
-async def avatar(interaction: discord.Interaction, member: discord.Member = None):
-    m = member or interaction.user
-    embed = discord.Embed(title=f"{m.name} - Avatar", color=discord.Color.blurple())
-    embed.set_image(url=m.display_avatar.url)
-    await interaction.response.send_message(embed=embed)
-
-@bot.tree.command(name="ping", description="Botun gecikmesini gösterir.")
-async def ping(interaction: discord.Interaction):
-    await interaction.response.send_message(f"🏓 Pong! `{round(bot.latency * 1000)} ms`", ephemeral=True)
-
-@bot.tree.command(name="bot-info", description="Bot hakkında bilgi gösterir.")
-async def bot_info(interaction: discord.Interaction):
-    up = int(time.time() - START_TIME)
-    d, rem = divmod(up, 86400)
-    h, rem = divmod(rem, 3600)
-    m, _ = divmod(rem, 60)
-    embed = discord.Embed(title="🤖 Eternal Bot", color=discord.Color.blurple())
-    embed.add_field(name="Sunucu", value=len(bot.guilds), inline=True)
-    embed.add_field(name="Kullanıcı", value=sum(g.member_count or 0 for g in bot.guilds), inline=True)
-    embed.add_field(name="Gecikme", value=f"{round(bot.latency * 1000)} ms", inline=True)
-    embed.add_field(name="Çalışma Süresi", value=f"{d}g {h}s {m}dk", inline=True)
-    embed.add_field(name="discord.py", value=discord.__version__, inline=True)
-    embed.set_thumbnail(url=bot.user.display_avatar.url)
-    await interaction.response.send_message(embed=embed)
-
-@bot.tree.command(name="snipe", description="Kanalda en son silinen mesajı gösterir.")
+# =====================================================
+# WARNINGS
+# =====================================================
+@bot.tree.command(name="warn", description="Warn a member.")
 @app_commands.guild_only()
 @app_commands.checks.has_permissions(manage_messages=True)
-async def snipe(interaction: discord.Interaction):
-    data = snipes.get(interaction.channel.id)
-    if not data:
-        return await interaction.response.send_message("Bu kanalda yakın zamanda silinen mesaj yok.", ephemeral=True)
-    content, author, when = data
-    embed = discord.Embed(description=content[:2000], color=discord.Color.red(), timestamp=when)
-    embed.set_author(name=str(author), icon_url=author.display_avatar.url)
+async def warn(interaction: discord.Interaction, member: discord.Member, reason: app_commands.Range[str, 1, 300]):
+    deny = check_target(interaction, member)
+    if deny:
+        return await reply(interaction, deny, "err")
+    gid, uid = str(interaction.guild.id), str(member.id)
+    warns = db["warns"].setdefault(gid, {}).setdefault(uid, [])
+    warns.append(reason)
+    mark()
+    msg = f"{member.mention} was warned. Reason: {reason} (total: **{len(warns)}**)"
+    if len(warns) >= AUTO_TIMEOUT_WARNS:
+        try:
+            await member.timeout(datetime.timedelta(minutes=AUTO_TIMEOUT_MINUTES), reason=f"{len(warns)} warnings")
+            msg += f"\nReached {len(warns)} warnings: timed out for {AUTO_TIMEOUT_MINUTES} min."
+        except Exception:
+            pass
+    await reply(interaction, msg, "warn")
+    await mod_log(interaction.guild, "⚠️ Member Warned", C.WARN, member, interaction.user, reason,
+                  extra=("Total Warnings", str(len(warns))))
+    await dm_user(member, interaction.guild, "warned", reason)
+
+@bot.tree.command(name="warnings", description="Show a member's warnings.")
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(manage_messages=True)
+async def warnings(interaction: discord.Interaction, member: discord.Member):
+    user_warns = db["warns"].get(str(interaction.guild.id), {}).get(str(member.id), [])
+    if not user_warns:
+        return await reply(interaction, f"{member.mention} has no warnings.", "info")
+    text = "\n".join(f"**{i + 1}.** {w}" for i, w in enumerate(user_warns))
+    embed = make_embed(f"⚠️ Warnings • {member.name}", text, C.WARN)
+    embed.set_thumbnail(url=member.display_avatar.url)
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
-@bot.tree.command(name="afk", description="AFK moduna geçersin, etiketlenince bilgi verilir.")
+@bot.tree.command(name="unwarn", description="Remove one warning by its number.")
 @app_commands.guild_only()
-async def afk_cmd(interaction: discord.Interaction, reason: app_commands.Range[str, 1, 100] = "AFK"):
-    db["afk"].setdefault(str(interaction.guild.id), {})[str(interaction.user.id)] = reason
+@app_commands.checks.has_permissions(manage_messages=True)
+async def unwarn(interaction: discord.Interaction, member: discord.Member, number: int):
+    user_warns = db["warns"].get(str(interaction.guild.id), {}).get(str(member.id), [])
+    if number < 1 or number > len(user_warns):
+        return await reply(interaction, "Invalid warning number. Check `/warnings`.", "err")
+    removed = user_warns.pop(number - 1)
     mark()
-    await interaction.response.send_message(f"💤 AFK moduna geçtin: {reason}", ephemeral=True)
+    await reply(interaction, f"Removed warning **{removed}** from {member.mention}.")
 
-@bot.tree.command(name="partner-stats", description="Partner istatistiklerini gösterir.")
-async def partner_stats(interaction: discord.Interaction):
-    data = load_partner_data()
-    embed = discord.Embed(title="🤝 Partner İstatistikleri", color=discord.Color.green(), timestamp=now())
-    embed.add_field(name="📅 Bugün", value=data["daily"], inline=True)
-    embed.add_field(name="📊 Bu Hafta", value=data["weekly"], inline=True)
-    embed.add_field(name="🏆 Toplam", value=data["total"], inline=True)
-    await interaction.response.send_message(embed=embed)
-
-@bot.tree.command(name="backup-now", description="Bot verilerini hemen yedekler.")
+@bot.tree.command(name="clear-warnings", description="Remove all of a member's warnings.")
+@app_commands.guild_only()
 @app_commands.checks.has_permissions(administrator=True)
-async def backup_now(interaction: discord.Interaction):
-    await interaction.response.defer(ephemeral=True)
-    if not backup_ready:
-        return await interaction.followup.send("Yedekleme şu an kapalı (başlangıçta geri yükleme başarısız olmuş). Render loglarına bak.", ephemeral=True)
-    ok = await do_backup(force=True)
-    await interaction.followup.send("✅ Yedek alındı." if ok else "❌ Yedek alınamadı, loglara bak.", ephemeral=True)
-
-@bot.tree.command(name="partner-reset", description="Partner sayaçlarını sıfırlar.")
-@app_commands.checks.has_permissions(administrator=True)
-async def partner_reset(interaction: discord.Interaction):
-    save_partner_data(default_partner_data())
-    await interaction.response.send_message("Partner sayaçları sıfırlandı.", ephemeral=True)
-
-# =====================================================
-# KURULUM KOMUTLARI
-# =====================================================
-
-@bot.tree.command(name="setup-welcome", description="Hoş geldin / ayrılış mesajlarının kanalını ayarlar.")
-@app_commands.guild_only()
-@app_commands.describe(channel="Mesajların gideceği kanal", message="Özel mesaj: {user} {name} {server} {count} kullanılabilir")
-@app_commands.checks.has_permissions(manage_guild=True)
-async def setup_welcome(interaction: discord.Interaction, channel: discord.TextChannel, message: str = None):
-    cfg = gcfg(interaction.guild.id)
-    cfg["welcome_channel"] = channel.id
-    cfg["welcome_message"] = message
+async def clear_warnings(interaction: discord.Interaction, member: discord.Member):
+    db["warns"].get(str(interaction.guild.id), {}).pop(str(member.id), None)
     mark()
-    await interaction.response.send_message(f"Hoş geldin kanalı {channel.mention} olarak ayarlandı.", ephemeral=True)
-
-@bot.tree.command(name="setup-autorole", description="Yeni gelen üyelere otomatik verilecek rolü ayarlar.")
-@app_commands.guild_only()
-@app_commands.checks.has_permissions(manage_guild=True)
-async def setup_autorole(interaction: discord.Interaction, role: discord.Role):
-    deny = check_role(interaction, role)
-    if deny:
-        return await interaction.response.send_message(deny, ephemeral=True)
-    gcfg(interaction.guild.id)["autorole"] = role.id
-    mark()
-    await interaction.response.send_message(f"Otomatik rol {role.mention} olarak ayarlandı.", ephemeral=True)
-
-@bot.tree.command(name="setup-tickets", description="Butonlu ticket panelini bir kanala gönderir.")
-@app_commands.guild_only()
-@app_commands.describe(channel="Panelin gönderileceği kanal", staff_role="Ticketları görecek yetkili rolü", category="Ticketların açılacağı kategori")
-@app_commands.checks.has_permissions(manage_guild=True)
-async def setup_tickets(interaction: discord.Interaction, channel: discord.TextChannel,
-                        staff_role: discord.Role = None, category: discord.CategoryChannel = None):
-    cfg = gcfg(interaction.guild.id)
-    cfg["ticket_staff"] = staff_role.id if staff_role else None
-    cfg["ticket_category"] = category.id if category else None
-    mark()
-    embed = discord.Embed(
-        title="🎫 Destek Sistemi",
-        description="Yardıma mı ihtiyacın var? Aşağıdaki butona tıklayarak özel bir destek kanalı açabilirsin.",
-        color=discord.Color.blurple()
-    )
-    view = discord.ui.View(timeout=None)
-    view.add_item(discord.ui.Button(label="Ticket Aç", style=discord.ButtonStyle.primary, emoji="🎫", custom_id="ticket_open"))
-    await channel.send(embed=embed, view=view)
-    await interaction.response.send_message(f"Ticket paneli {channel.mention} kanalına gönderildi.", ephemeral=True)
-
-@bot.tree.command(name="rol-panel", description="Butonla rol alınabilen bir panel oluşturur.")
-@app_commands.guild_only()
-@app_commands.describe(title="Panel başlığı", role1="1. rol", role2="2. rol", role3="3. rol", role4="4. rol", role5="5. rol")
-@app_commands.checks.has_permissions(manage_roles=True)
-async def rol_panel(interaction: discord.Interaction, title: app_commands.Range[str, 1, 100], role1: discord.Role,
-                    role2: discord.Role = None, role3: discord.Role = None,
-                    role4: discord.Role = None, role5: discord.Role = None):
-    roles = [r for r in (role1, role2, role3, role4, role5) if r]
-    for r in roles:
-        deny = check_role(interaction, r)
-        if deny:
-            return await interaction.response.send_message(f"{r.name}: {deny}", ephemeral=True)
-    embed = discord.Embed(
-        title=f"🎭 {title}",
-        description="Rol almak veya bırakmak için butonlara tıkla:\n\n" + "\n".join(r.mention for r in roles),
-        color=discord.Color.blurple()
-    )
-    view = discord.ui.View(timeout=None)
-    for r in roles:
-        view.add_item(discord.ui.Button(label=r.name, style=discord.ButtonStyle.secondary, custom_id=f"rp:{r.id}"))
-    await interaction.channel.send(embed=embed, view=view)
-    await interaction.response.send_message("Rol paneli oluşturuldu.", ephemeral=True)
+    await reply(interaction, f"All warnings for {member.mention} were cleared.")
 
 # =====================================================
-# AUTOMOD KOMUTLARI
+# COMMUNITY: ANNOUNCE, SAY, GIVEAWAY, POLL, AFK, SNIPE
 # =====================================================
+ANNOUNCE_COLORS = {
+    "blue": C.MAIN, "green": C.OK, "red": C.ERR, "gold": C.GOLD, "purple": C.PURPLE, "dark": C.DARK,
+}
 
-@bot.tree.command(name="automod", description="Otomatik moderasyon özelliklerini açar/kapatır.")
+@bot.tree.command(name="announce", description="Post an announcement as an embed.")
 @app_commands.guild_only()
-@app_commands.describe(feature="Özellik", enabled="Açık mı?")
-@app_commands.choices(feature=[
-    app_commands.Choice(name="Spam koruması", value="am_spam"),
-    app_commands.Choice(name="Davet linki engeli", value="am_invite"),
-    app_commands.Choice(name="Küfür filtresi", value="am_badwords"),
-    app_commands.Choice(name="Toplu etiket koruması", value="am_mention"),
-])
+@app_commands.describe(
+    channel="Where to post it", title="Announcement title",
+    message="Text (write \\n for a new line)", color="Embed color",
+    image_url="Optional big image link", ping="Optional mention above the embed")
+@app_commands.choices(
+    color=[app_commands.Choice(name=n.title(), value=n) for n in ANNOUNCE_COLORS],
+    ping=[app_commands.Choice(name="No ping", value="none"),
+          app_commands.Choice(name="@everyone", value="everyone"),
+          app_commands.Choice(name="@here", value="here")])
 @app_commands.checks.has_permissions(manage_guild=True)
-async def automod(interaction: discord.Interaction, feature: app_commands.Choice[str], enabled: bool):
-    gcfg(interaction.guild.id)[feature.value] = enabled
-    mark()
-    durum = "açıldı ✅" if enabled else "kapatıldı ❌"
-    await interaction.response.send_message(f"**{feature.name}** {durum}", ephemeral=True)
+async def announce(interaction: discord.Interaction, channel: discord.TextChannel,
+                   title: app_commands.Range[str, 1, 200], message: app_commands.Range[str, 1, 3500],
+                   color: app_commands.Choice[str] = None, image_url: str = None,
+                   ping: app_commands.Choice[str] = None):
+    col = ANNOUNCE_COLORS[color.value] if color else C.MAIN
+    embed = discord.Embed(title=f"📢 {title}", description=message.replace("\\n", "\n"), color=col, timestamp=now())
+    embed.set_author(name=interaction.user.display_name, icon_url=interaction.user.display_avatar.url)
+    if interaction.guild.icon:
+        embed.set_thumbnail(url=interaction.guild.icon.url)
+    if image_url and image_url.startswith(("http://", "https://")):
+        embed.set_image(url=image_url)
+    embed.set_footer(text=f"{interaction.guild.name} • Announcement")
 
-@bot.tree.command(name="badword-add", description="Yasaklı kelime ekler.")
+    content = None
+    allow = discord.AllowedMentions.none()
+    if ping and ping.value != "none":
+        if interaction.user.guild_permissions.mention_everyone:
+            content = "@everyone" if ping.value == "everyone" else "@here"
+            allow = discord.AllowedMentions(everyone=True)
+        else:
+            return await reply(interaction, "You need the **Mention Everyone** permission to ping.", "err")
+    try:
+        await channel.send(content=content, embed=embed, allowed_mentions=allow)
+    except discord.Forbidden:
+        return await reply(interaction, f"I can't send messages in {channel.mention}.", "err")
+    await reply(interaction, f"Announcement posted in {channel.mention}.")
+
+@bot.tree.command(name="say", description="Make the bot send a plain message.")
 @app_commands.guild_only()
+@app_commands.checks.has_permissions(manage_messages=True)
+async def say(interaction: discord.Interaction, message: str, channel: discord.TextChannel = None):
+    target = channel or interaction.channel
+    await target.send(message, allowed_mentions=discord.AllowedMentions.none())
+    await reply(interaction, "Message sent.")
+
+@bot.tree.command(name="giveaway", description="Start a giveaway.")
+@app_commands.guild_only()
+@app_commands.describe(minutes="Duration in minutes", prize="Prize", winners="Number of winners")
 @app_commands.checks.has_permissions(manage_guild=True)
-async def badword_add(interaction: discord.Interaction, word: str):
-    words = gcfg(interaction.guild.id).setdefault("badwords", [])
-    w = word.lower().strip()
-    if w in words:
-        return await interaction.response.send_message("Bu kelime zaten listede.", ephemeral=True)
-    words.append(w)
-    mark()
-    await interaction.response.send_message(f"`{w}` yasaklı kelimelere eklendi.", ephemeral=True)
-
-@bot.tree.command(name="badword-remove", description="Yasaklı kelime siler.")
-@app_commands.guild_only()
-@app_commands.checks.has_permissions(manage_guild=True)
-async def badword_remove(interaction: discord.Interaction, word: str):
-    words = gcfg(interaction.guild.id).setdefault("badwords", [])
-    w = word.lower().strip()
-    if w not in words:
-        return await interaction.response.send_message("Bu kelime listede yok.", ephemeral=True)
-    words.remove(w)
-    mark()
-    await interaction.response.send_message(f"`{w}` listeden silindi.", ephemeral=True)
-
-@bot.tree.command(name="badword-list", description="Yasaklı kelime listesini gösterir.")
-@app_commands.guild_only()
-@app_commands.checks.has_permissions(manage_guild=True)
-async def badword_list(interaction: discord.Interaction):
-    words = gcfg(interaction.guild.id).get("badwords", [])
-    text = ", ".join(f"`{w}`" for w in words) if words else "Liste boş."
-    await interaction.response.send_message(text[:1900], ephemeral=True)
-
-# =====================================================
-# SEVİYE SİSTEMİ
-# =====================================================
-
-@bot.tree.command(name="rank", description="Seviye ve XP durumunu gösterir.")
-@app_commands.guild_only()
-async def rank(interaction: discord.Interaction, member: discord.Member = None):
-    m = member or interaction.user
-    gid = str(interaction.guild.id)
-    table = db["xp"].get(gid, {})
-    xp = table.get(str(m.id), 0)
-    lvl = level_from_xp(xp)
-    cur, nxt = xp_for_level(lvl), xp_for_level(lvl + 1)
-    progress = int((xp - cur) / (nxt - cur) * 10)
-    bar = "🟩" * progress + "⬜" * (10 - progress)
-    ordered = sorted(table.items(), key=lambda x: x[1], reverse=True)
-    pos = next((i + 1 for i, (u, _) in enumerate(ordered) if u == str(m.id)), "-")
-    embed = discord.Embed(title=f"⭐ {m.name} - Seviye Kartı", color=discord.Color.gold())
-    embed.add_field(name="Seviye", value=lvl, inline=True)
-    embed.add_field(name="Sıralama", value=f"#{pos}", inline=True)
-    embed.add_field(name="XP", value=f"{xp} / {nxt}", inline=True)
-    embed.add_field(name="İlerleme", value=bar, inline=False)
-    embed.set_thumbnail(url=m.display_avatar.url)
-    await interaction.response.send_message(embed=embed)
-
-@bot.tree.command(name="leaderboard", description="Sunucunun en yüksek seviyeli 10 üyesini gösterir.")
-@app_commands.guild_only()
-async def leaderboard(interaction: discord.Interaction):
-    table = db["xp"].get(str(interaction.guild.id), {})
-    ordered = sorted(table.items(), key=lambda x: x[1], reverse=True)[:10]
-    if not ordered:
-        return await interaction.response.send_message("Henüz kimse XP kazanmamış.", ephemeral=True)
-    medals = ["🥇", "🥈", "🥉"]
-    lines = []
-    for i, (uid, xp) in enumerate(ordered):
-        prefix = medals[i] if i < 3 else f"`{i+1}.`"
-        lines.append(f"{prefix} <@{uid}> - Seviye **{level_from_xp(xp)}** ({xp} XP)")
-    embed = discord.Embed(title="🏆 Liderlik Tablosu", description="\n".join(lines), color=discord.Color.gold())
-    await interaction.response.send_message(embed=embed)
-
-@bot.tree.command(name="level-role", description="Belirli seviyeye ulaşanlara verilecek rolü ayarlar.")
-@app_commands.guild_only()
-@app_commands.checks.has_permissions(manage_roles=True)
-async def level_role(interaction: discord.Interaction, level: app_commands.Range[int, 1, 1000], role: discord.Role):
-    deny = check_role(interaction, role)
-    if deny:
-        return await interaction.response.send_message(deny, ephemeral=True)
-    db["level_roles"].setdefault(str(interaction.guild.id), {})[str(level)] = role.id
-    mark()
-    await interaction.response.send_message(f"Seviye **{level}** ulaşanlara {role.mention} rolü verilecek.", ephemeral=True)
-
-# =====================================================
-# ETKİNLİK: ÇEKİLİŞ + OYLAMA
-# =====================================================
-
-@bot.tree.command(name="cekilis", description="Çekiliş başlatır.")
-@app_commands.guild_only()
-@app_commands.describe(minutes="Süre (dakika)", prize="Ödül", winners="Kazanan sayısı")
-@app_commands.checks.has_permissions(manage_guild=True)
-async def cekilis(interaction: discord.Interaction, minutes: app_commands.Range[int, 1, 10080],
-                  prize: app_commands.Range[str, 1, 100], winners: app_commands.Range[int, 1, 20] = 1):
+async def giveaway(interaction: discord.Interaction, minutes: app_commands.Range[int, 1, 10080],
+                   prize: app_commands.Range[str, 1, 100], winners: app_commands.Range[int, 1, 20] = 1):
     end = time.time() + minutes * 60
-    embed = discord.Embed(
-        title=f"🎉 {prize}",
-        description=f"Katılmak için 🎉 tepkisine tıkla!\n\nBitiş: {discord.utils.format_dt(datetime.datetime.fromtimestamp(end, datetime.timezone.utc), 'R')}\nKazanan sayısı: **{winners}**\nDüzenleyen: {interaction.user.mention}",
-        color=discord.Color.gold(), timestamp=now()
-    )
-    await interaction.response.send_message("Çekiliş başlatıldı!", ephemeral=True)
+    end_dt = datetime.datetime.fromtimestamp(end, datetime.timezone.utc)
+    embed = make_embed(
+        f"🎉 {prize}",
+        f"React with 🎉 to enter!\n\n⏰ Ends: {discord.utils.format_dt(end_dt, 'R')}\n🏆 Winners: **{winners}**\n👤 Hosted by: {interaction.user.mention}",
+        C.GOLD)
+    await reply(interaction, "Giveaway started!")
     msg = await interaction.channel.send(embed=embed)
     await msg.add_reaction("🎉")
     db["giveaways"].append({"guild": interaction.guild.id, "channel": interaction.channel.id,
                             "message": msg.id, "end": end, "prize": prize, "winners": max(1, winners)})
     mark()
 
-@bot.tree.command(name="oylama", description="Reaksiyonlu oylama başlatır.")
+@bot.tree.command(name="poll", description="Start a reaction poll.")
 @app_commands.guild_only()
 @app_commands.checks.has_permissions(manage_messages=True)
-async def oylama(interaction: discord.Interaction, question: str, option1: str = None,
-                 option2: str = None, option3: str = None, option4: str = None):
+async def poll(interaction: discord.Interaction, question: str, option1: str = None,
+               option2: str = None, option3: str = None, option4: str = None):
     options = [o for o in (option1, option2, option3, option4) if o]
     if len(options) == 1:
-        return await interaction.response.send_message("En az 2 seçenek girmelisin (ya da hiç girme: Evet/Hayır olur).", ephemeral=True)
-    embed = discord.Embed(title=f"📊 {question}", color=discord.Color.blurple(), timestamp=now())
-    embed.set_footer(text=f"Oylamayı başlatan: {interaction.user.name}")
+        return await reply(interaction, "Add at least 2 options (or none for a Yes/No poll).", "err")
+    embed = make_embed(f"📊 {question}", None, C.MAIN)
+    embed.set_footer(text=f"Poll by {interaction.user.name}")
     if options:
         emojis = ["1️⃣", "2️⃣", "3️⃣", "4️⃣"]
         embed.description = "\n".join(f"{emojis[i]} {o}" for i, o in enumerate(options))
     else:
         emojis = ["✅", "❌"]
-        embed.description = "✅ Evet\n❌ Hayır"
-    await interaction.response.send_message("Oylama oluşturuldu.", ephemeral=True)
+        embed.description = "✅ Yes\n❌ No"
+    await reply(interaction, "Poll created.")
     msg = await interaction.channel.send(embed=embed)
     for em in emojis[:len(options) or 2]:
         await msg.add_reaction(em)
 
-# =====================================================
-# EĞLENCE VE ARAÇLAR
-# =====================================================
+@bot.tree.command(name="afk", description="Set your AFK status; people who mention you are told.")
+@app_commands.guild_only()
+async def afk_cmd(interaction: discord.Interaction, reason: app_commands.Range[str, 1, 100] = "AFK"):
+    db["afk"].setdefault(str(interaction.guild.id), {})[str(interaction.user.id)] = reason
+    mark()
+    await reply(interaction, f"💤 You're now AFK: {reason}", "info")
 
-@bot.tree.command(name="zar", description="Zar atar.")
-async def zar(interaction: discord.Interaction, sides: int = 6):
-    sides = max(2, min(sides, 1000))
-    await interaction.response.send_message(f"🎲 {interaction.user.mention} zar attı: **{random.randint(1, sides)}** (1-{sides})")
-
-@bot.tree.command(name="yazitura", description="Yazı tura atar.")
-async def yazitura(interaction: discord.Interaction):
-    await interaction.response.send_message(f"🪙 {random.choice(['Yazı', 'Tura'])}!")
-
-@bot.tree.command(name="8ball", description="Sorduğun soruya cevap verir.")
-async def eightball(interaction: discord.Interaction, question: app_commands.Range[str, 1, 200]):
-    answers = ["Kesinlikle evet.", "Bence evet.", "Olabilir.", "Şu an belli değil.", "Pek sanmıyorum.", "Hayır.", "Kesinlikle hayır.", "Tekrar sor."]
-    await interaction.response.send_message(f"🎱 **{question}**\n{random.choice(answers)}")
-
-@bot.tree.command(name="say", description="Botun belirttiğin mesajı yazmasını sağlar.")
+@bot.tree.command(name="snipe", description="Show the last deleted message in this channel.")
 @app_commands.guild_only()
 @app_commands.checks.has_permissions(manage_messages=True)
-async def say(interaction: discord.Interaction, message: str, channel: discord.TextChannel = None):
-    target = channel or interaction.channel
-    await target.send(message, allowed_mentions=discord.AllowedMentions.none())
-    await interaction.response.send_message("Mesaj gönderildi.", ephemeral=True)
+async def snipe(interaction: discord.Interaction):
+    data = snipes.get(interaction.channel.id)
+    if not data:
+        return await reply(interaction, "No recently deleted messages in this channel.", "info")
+    content, author, when = data
+    embed = discord.Embed(description=content[:2000], color=C.ERR, timestamp=when)
+    embed.set_author(name=str(author), icon_url=author.display_avatar.url)
+    await interaction.response.send_message(embed=embed, ephemeral=True)
 
-# Flask sunucusunu başlat ve botu çalıştır
-if __name__ == "__main__":
-    keep_alive()
-    bot.run(TOKEN)
+# =====================================================
+# INFO COMMANDS
+# =====================================================
+@bot.tree.command(name="user-info", description="Show information about a user.")
+@app_commands.guild_only()
+async def user_info(interaction: discord.Interaction, member: discord.Member = None):
+    m = member or interaction.user
+    embed = make_embed(f"👤 {m.display_name}", None, m.color if m.color.value else C.MAIN)
+    embed.add_field(name="Username", value=f"{m} (`{m.id}`)", inline=False)
+    embed.add_field(name="Created", value=discord.utils.format_dt(m.created_at, "D"), inline=True)
+    if m.joined_at:
+        embed.add_field(name="Joined", value=discord.utils.format_dt(m.joined_at, "D"), inline=True)
+    embed.add_field(name="Top Role", value=m.top_role.mention if not m.top_role.is_default() else "None", inline=True)
+    warn_count = len(db["warns"].get(str(interaction.guild.id), {}).get(str(m.id), []))
+    if warn_count and interaction.user.guild_permissions.manage_messages:
+        embed.add_field(name="Warnings", value=str(warn_count), inline=True)
+    roles = [r.mention for r in m.roles if r != interaction.guild.default_role]
+    if roles:
+        embed.add_field(name="Roles", value=" ".join(roles[-10:]), inline=False)
+    embed.set_thumbnail(url=m.display_avatar.url)
+    await interaction.response.send_message(embed=embed)
+
+@bot.tree.command(name="server-info", description="Show information about this server.")
+@app_commands.guild_only()
+async def server_info(interaction: discord.Interaction):
+    guild = interaction.guild
+    embed = make_embed(f"🏰 {guild.name}", guild.description, C.PURPLE)
+    embed.add_field(name="Members", value=str(guild.member_count), inline=True)
+    embed.add_field(name="Created", value=discord.utils.format_dt(guild.created_at, "D"), inline=True)
+    embed.add_field(name="Owner", value=guild.owner.mention if guild.owner else "?", inline=True)
+    embed.add_field(name="Channels", value=str(len(guild.channels)), inline=True)
+    embed.add_field(name="Roles", value=str(len(guild.roles)), inline=True)
+    embed.add_field(name="Boosts", value=str(guild.premium_subscription_count or 0), inline=True)
+    if guild.icon:
+        embed.set_thumbnail(url=guild.icon.url)
+    await interaction.response.send_message(embed=embed)
+
+@bot.tree.command(name="role-info", description="Show information about a role.")
+@app_commands.guild_only()
+async def role_info(interaction: discord.Interaction, role: discord.Role):
+    embed = make_embed(f"🎭 {role.name}", None, role.color if role.color.value else C.MAIN)
+    embed.add_field(name="ID", value=str(role.id), inline=True)
+    embed.add_field(name="Members", value=str(len(role.members)), inline=True)
+    embed.add_field(name="Color", value=str(role.color), inline=True)
+    embed.add_field(name="Mentionable", value="Yes" if role.mentionable else "No", inline=True)
+    embed.add_field(name="Hoisted", value="Yes" if role.hoist else "No", inline=True)
+    embed.add_field(name="Created", value=discord.utils.format_dt(role.created_at, "D"), inline=True)
+    await interaction.response.send_message(embed=embed)
+
+@bot.tree.command(name="avatar", description="Show a user's avatar.")
+async def avatar(interaction: discord.Interaction, member: discord.Member = None):
+    m = member or interaction.user
+    embed = make_embed(f"🖼️ {m.display_name}", None, C.MAIN)
+    embed.set_image(url=m.display_avatar.url)
+    await interaction.response.send_message(embed=embed)
+
+@bot.tree.command(name="ping", description="Show the bot's latency.")
+async def ping(interaction: discord.Interaction):
+    await reply(interaction, f"🏓 Pong! `{round(bot.latency * 1000)} ms`", "info")
+
+@bot.tree.command(name="bot-info", description="Show information about the bot.")
+async def bot_info(interaction: discord.Interaction):
+    up = int(time.time() - START_TIME)
+    d, rem = divmod(up, 86400)
+    h, rem = divmod(rem, 3600)
+    m, _ = divmod(rem, 60)
+    embed = make_embed("🤖 Eternal", "Moderation, protection and community tools.", C.MAIN)
+    embed.add_field(name="Servers", value=str(len(bot.guilds)), inline=True)
+    embed.add_field(name="Users", value=str(sum(g.member_count or 0 for g in bot.guilds)), inline=True)
+    embed.add_field(name="Latency", value=f"{round(bot.latency * 1000)} ms", inline=True)
+    embed.add_field(name="Uptime", value=f"{d}d {h}h {m}m", inline=True)
+    embed.add_field(name="discord.py", value=discord.__version__, inline=True)
+    embed.set_thumbnail(url=bot.user.display_avatar.url)
+    await interaction.response.send_message(embed=embed)
+
+@bot.tree.command(name="partner-stats", description="Show partner statistics.")
+async def partner_stats(interaction: discord.Interaction):
+    data = load_partner_data()
+    embed = make_embed("🤝 Partner Statistics", None, C.OK)
+    embed.add_field(name="📅 Today", value=str(data["daily"]), inline=True)
+    embed.add_field(name="📊 This Week", value=str(data["weekly"]), inline=True)
+    embed.add_field(name="🏆 All Time", value=str(data["total"]), inline=True)
+    await interaction.response.send_message(embed=embed)
+
+# =====================================================
+# SETUP COMMANDS
+# =====================================================
+@bot.tree.command(name="log-channel", description="Choose the channel where logs are sent.")
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(manage_guild=True)
+async def log_channel(interaction: discord.Interaction, channel: discord.TextChannel):
+    gcfg(interaction.guild.id)["log_channel"] = channel.id
+    mark()
+    await reply(interaction, f"Logs will now be sent to {channel.mention}.")
+
+@bot.tree.command(name="backup-now", description="Back up the bot's data right now.")
+@app_commands.checks.has_permissions(administrator=True)
+async def backup_now(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    if not backup_ready:
+        return await reply(interaction, "Backups are off (the restore at startup failed). Check the Render logs.", "err")
+    ok = await do_backup(force=True)
+    await reply(interaction, "Backup saved." if ok else "Backup failed, check the logs.", "ok" if ok else "err")
+
+@bot.tree.command(name="partner-reset", description="Reset the partner counters.")
+@app_commands.checks.has_permissions(administrator=True)
+async def partner_reset(interaction: discord.Interaction):
+    save_partner_data(default_partner_data())
+    await reply(interaction, "Partner counters were reset.")
+
+# --- Welcome / Goodbye setup ---
+GREET_HELP = "Placeholders: {user} {username} {server} {count} — write \\n for a new line"
+
+async def save_greet(interaction, kind, channel, title, description, image_url, greet_message):
+    if image_url and not image_url.startswith(("http://", "https://")):
+        return await reply(interaction, "The image must be a direct link starting with http:// or https://", "err")
+    cfg = gcfg(interaction.guild.id)
+    cfg[kind] = {"channel": channel.id, "title": title, "description": description,
+                 "image": image_url, "message": greet_message}
+    mark()
+    await reply(interaction, f"{kind.title()} message is set to {channel.mention}. Preview below.")
+    content, e = build_greet(cfg[kind], interaction.user, kind)
+    await interaction.followup.send(content=content or None, embed=e, ephemeral=True)
+
+async def test_greet(interaction, kind):
+    block = greet_block(interaction.guild.id, kind)
+    if not block or not block.get("channel"):
+        return await reply(interaction, f"No {kind} message is set up. Use `/{kind}-setup` first.", "err")
+    ch = interaction.guild.get_channel(block["channel"])
+    if not ch:
+        return await reply(interaction, "The saved channel no longer exists. Run the setup again.", "err")
+    content, e = build_greet(block, interaction.user, kind)
+    await ch.send(content=content or None, embed=e, allowed_mentions=discord.AllowedMentions(users=True))
+    await reply(interaction, f"Test {kind} message sent to {ch.mention}.")
+
+async def disable_greet(interaction, kind):
+    cfg = gcfg(interaction.guild.id)
+    cfg.pop(kind, None)
+    if cfg.get("welcome_channel"):
+        cfg.pop("welcome_channel", None)
+    mark()
+    await reply(interaction, f"{kind.title()} messages are now disabled.", "warn")
+
+@bot.tree.command(name="welcome-setup", description="Set up the welcome message (greet text + embed).")
+@app_commands.guild_only()
+@app_commands.describe(
+    channel="Channel for welcome messages",
+    title="Embed title",
+    description=f"Embed text. {GREET_HELP}",
+    image_url="Big image link shown in the embed",
+    greet_message="Text above the embed (default: {user} ping)")
+@app_commands.checks.has_permissions(manage_guild=True)
+async def welcome_setup(interaction: discord.Interaction, channel: discord.TextChannel,
+                        title: app_commands.Range[str, 1, 200] = None,
+                        description: app_commands.Range[str, 1, 1500] = None,
+                        image_url: str = None, greet_message: app_commands.Range[str, 1, 500] = None):
+    await save_greet(interaction, "welcome", channel, title, description, image_url, greet_message)
+
+@bot.tree.command(name="welcome-test", description="Send a test welcome message as yourself.")
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(manage_guild=True)
+async def welcome_test(interaction: discord.Interaction):
+    await test_greet(interaction, "welcome")
+
+@bot.tree.command(name="welcome-disable", description="Turn off welcome messages.")
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(manage_guild=True)
+async def welcome_disable(interaction: discord.Interaction):
+    await disable_greet(interaction, "welcome")
+
+@bot.tree.command(name="goodbye-setup", description="Set up the goodbye message (greet text + embed).")
+@app_commands.guild_only()
+@app_commands.describe(
+    channel="Channel for goodbye messages",
+    title="Embed title",
+    description=f"Embed text. {GREET_HELP}",
+    image_url="Big image link shown in the embed",
+    greet_message="Optional text above the embed")
+@app_commands.checks.has_permissions(manage_guild=True)
+async def goodbye_setup(interaction: discord.Interaction, channel: discord.TextChannel,
+                        title: app_commands.Range[str, 1, 200] = None,
+                        description: app_commands.Range[str, 1, 1500] = None,
+                        image_url: str = None, greet_message: app_commands.Range[str, 1, 500] = None):
+    await save_greet(interaction, "goodbye", channel, title, description, image_url, greet_message)
+
+@bot.tree.command(name="goodbye-test", description="Send a test goodbye message as yourself.")
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(manage_guild=True)
+async def goodbye_test(interaction: discord.Interaction):
+    await test_greet(interaction, "goodbye")
+
+@bot.tree.command(name="goodbye-disable", description="Turn off goodbye messages.")
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(manage_guild=True)
+async def goodbye_disable(interaction: discord.Interaction):
+    await disable_greet(interaction, "goodbye")
+
+@bot.tree.command(name="autorole", description="Set the role given automatically to new members.")
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(manage_guild=True)
+async def autorole(interaction: discord.Interaction, role: discord.Role):
+    deny = check_role(interaction, role)
+    if deny:
+        return await reply(interaction, deny, "err")
+    gcfg(interaction.guild.id)["autorole"] = role.id
+    mark()
+    await reply(interaction, f"New members will receive {role.mention}.")
+
+@bot.tree.command(name="ticket-setup", description="Send the ticket panel to a channel.")
+@app_commands.guild_only()
+@app_commands.describe(channel="Where to send the panel", staff_role="Role that can see tickets", category="Category for new tickets")
+@app_commands.checks.has_permissions(manage_guild=True)
+async def ticket_setup(interaction: discord.Interaction, channel: discord.TextChannel,
+                       staff_role: discord.Role = None, category: discord.CategoryChannel = None):
+    cfg = gcfg(interaction.guild.id)
+    cfg["ticket_staff"] = staff_role.id if staff_role else None
+    cfg["ticket_category"] = category.id if category else None
+    mark()
+    embed = make_embed("🎫 Support Center",
+                       "Need help? Press the button below to open a private support channel.", C.MAIN)
+    view = discord.ui.View(timeout=None)
+    view.add_item(discord.ui.Button(label="Open Ticket", style=discord.ButtonStyle.primary, emoji="🎫", custom_id="ticket_open"))
+    await channel.send(embed=embed, view=view)
+    await reply(interaction, f"Ticket panel sent to {channel.mention}.")
+
+@bot.tree.command(name="role-panel", description="Create a panel where members get roles with buttons.")
+@app_commands.guild_only()
+@app_commands.describe(title="Panel title", role1="Role 1", role2="Role 2", role3="Role 3", role4="Role 4", role5="Role 5")
+@app_commands.checks.has_permissions(manage_roles=True)
+async def role_panel(interaction: discord.Interaction, title: app_commands.Range[str, 1, 100], role1: discord.Role,
+                     role2: discord.Role = None, role3: discord.Role = None,
+                     role4: discord.Role = None, role5: discord.Role = None):
+    roles = [r for r in (role1, role2, role3, role4, role5) if r]
+    for r in roles:
+        deny = check_role(interaction, r)
+        if deny:
+            return await reply(interaction, f"{r.name}: {deny}", "err")
+    embed = make_embed(f"🎭 {title}", "Press a button to get or drop a role:\n\n" + "\n".join(r.mention for r in roles), C.MAIN)
+    view = discord.ui.View(timeout=None)
+    for r in roles:
+        view.add_item(discord.ui.Button(label=r.name, style=discord.ButtonStyle.secondary, custom_id=f"rp:{r.id}"))
+    await interaction.channel.send(embed=embed, view=view)
+    await reply(interaction, "Role panel created.")
+
+# =====================================================
+# AUTOMOD TOGGLES + BAD WORDS
+# =====================================================
+async def am_toggle(interaction, key, label, enabled):
+    gcfg(interaction.guild.id)[key] = enabled
+    mark()
+    await reply(interaction, f"**{label}** is now **{'enabled' if enabled else 'disabled'}**.", "ok" if enabled else "warn")
+
+@bot.tree.command(name="automod-spam", description="Turn spam protection on or off.")
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(manage_guild=True)
+async def automod_spam(interaction: discord.Interaction, enabled: bool):
+    await am_toggle(interaction, "am_spam", "Spam protection", enabled)
+
+@bot.tree.command(name="automod-invites", description="Turn the invite link blocker on or off.")
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(manage_guild=True)
+async def automod_invites(interaction: discord.Interaction, enabled: bool):
+    await am_toggle(interaction, "am_invite", "Invite link blocker", enabled)
+
+@bot.tree.command(name="automod-badwords", description="Turn the bad word filter on or off.")
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(manage_guild=True)
+async def automod_badwords(interaction: discord.Interaction, enabled: bool):
+    await am_toggle(interaction, "am_badwords", "Bad word filter", enabled)
+
+@bot.tree.command(name="automod-mentions", description="Turn mass mention protection on or off.")
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(manage_guild=True)
+async def automod_mentions(interaction: discord.Interaction, enabled: bool):
+    await am_toggle(interaction, "am_mention", "Mass mention protection", enabled)
+
+@bot.tree.command(name="badword-add", description="Add a banned word.")
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(manage_guild=True)
+async def badword_add(interaction: discord.Interaction, word: str):
+    words = gcfg(interaction.guild.id).setdefault("badwords", [])
+    w = word.lower().strip()
+    if w in words:
+        return await reply(interaction, "That word is already in the list.", "warn")
+    words.append(w)
+    mark()
+    await reply(interaction, f"`{w}` was added to the banned words.")
+
+@bot.tree.command(name="badword-remove", description="Remove a banned word.")
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(manage_guild=True)
+async def badword_remove(interaction: discord.Interaction, word: str):
+    words = gcfg(interaction.guild.id).setdefault("badwords", [])
+    w = word.lower().strip()
+    if w not in words:
+        return await reply(interaction, "That word isn't in the list.", "err")
+    words.remove(w)
