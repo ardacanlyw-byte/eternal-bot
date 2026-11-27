@@ -2101,7 +2101,7 @@ async def badword_remove(interaction: discord.Interaction, word: str):
     if w not in words:
         return await reply(interaction, "That word isn't in the list.", "err")
     words.remove(w)
-        mark()
+    mark()
     await reply(interaction, f"`{w}` was removed from the banned words.")
 
 @bot.tree.command(name="badword-list", description="Show the banned words.")
