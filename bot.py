@@ -2101,3 +2101,37 @@ async def badword_remove(interaction: discord.Interaction, word: str):
     if w not in words:
         return await reply(interaction, "That word isn't in the list.", "err")
     words.remove(w)
+        mark()
+    await reply(interaction, f"`{w}` was removed from the banned words.")
+
+@bot.tree.command(name="badword-list", description="Show the banned words.")
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(manage_guild=True)
+async def badword_list(interaction: discord.Interaction):
+    words = gcfg(interaction.guild.id).get("badwords", [])
+    if not words:
+        return await reply(interaction, "The banned word list is empty.", "info")
+    await reply(interaction, "Banned words: " + ", ".join(f"`{w}`" for w in words), "info")
+
+@bot.tree.command(name="dice", description="Roll a dice.")
+async def dice(interaction: discord.Interaction, sides: app_commands.Range[int, 2, 1000] = 6):
+    await reply(interaction, f"🎲 You rolled **{random.randint(1, sides)}** (1-{sides})", "info", ephemeral=False)
+
+@bot.tree.command(name="coinflip", description="Flip a coin.")
+async def coinflip(interaction: discord.Interaction):
+    await reply(interaction, f"🪙 **{random.choice(['Heads', 'Tails'])}**", "info", ephemeral=False)
+
+@bot.tree.command(name="8ball", description="Ask the magic 8-ball.")
+async def eight_ball(interaction: discord.Interaction, question: str):
+    answers = ["Yes.", "No.", "Maybe.", "Definitely!", "Not likely.", "Ask again later.", "Without a doubt.", "I wouldn't count on it."]
+    await reply(interaction, f"🎱 {random.choice(answers)}", "info", ephemeral=False)
+
+# =====================================================
+# START
+# =====================================================
+if __name__ == "__main__":
+    if not TOKEN:
+        print("DISCORD_TOKEN is missing! Add it in Render > Environment.")
+        sys.exit(1)
+    keep_alive()
+    bot.run(TOKEN)
